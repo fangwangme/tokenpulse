@@ -297,7 +297,7 @@ func drawGauge(c *canvas, x, y, width int, percent float64, expected *float64, c
 	filled := gaugeFill(percent, width)
 	marker := -1
 	if expected != nil {
-		marker = int(*expected/100*float64(width) + 0.5)
+		marker = clampInt(int(*expected/100*float64(width)+0.5), 0, width-1)
 	}
 	for i := 0; i < width; i++ {
 		char := "░"
@@ -306,8 +306,12 @@ func drawGauge(c *canvas, x, y, width int, percent float64, expected *float64, c
 			char = "█"
 			style = fgStyle(color)
 		}
-		if i == marker && i >= filled {
-			char = "▏"
+		if i == marker {
+			if i < filled {
+				char = "█"
+			} else {
+				char = "▏"
+			}
 			style = boldStyle(theme.fg)
 		}
 		c.set(x+i, y, char, style)
