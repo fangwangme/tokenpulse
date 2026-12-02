@@ -53,6 +53,7 @@ type Server struct {
 	WebDir  string
 
 	mu            sync.Mutex
+	accessMu      sync.RWMutex
 	pairMu        sync.Mutex
 	pairTimes     map[string][]time.Time
 	wsClients     map[*wsClient]bool
@@ -62,6 +63,14 @@ type Server struct {
 	stopOnce      sync.Once
 	httpServer    *http.Server
 	unixServer    *http.Server
+}
+
+var tailscaleRetryDelays = []time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
 }
 
 func NewServer(opts Options) (*Server, error) {
@@ -149,15 +158,29 @@ func (s *Server) Run() error {
 	defer socket.Close()
 	defer os.Remove(socketPath)
 
-	s.Access = buildAccess(s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
-	_ = os.WriteFile(filepath.Join(s.DataDir, "serve.url"), []byte(s.Access.URL), 0o600)
-	listener, err := net.Listen("tcp", net.JoinHostPort(s.Access.BindHost, strconv.Itoa(s.Options.Port)))
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	go func() {
+		select {
+		case <-s.stop:
+			runCancel()
+		case <-runCtx.Done():
+		}
+	}()
+
+	initialAccess := buildAccess(runCtx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
+	s.setAccess(initialAccess)
+	_ = os.WriteFile(filepath.Join(s.DataDir, "serve.url"), []byte(initialAccess.URL), 0o600)
+	listener, err := net.Listen("tcp", net.JoinHostPort(initialAccess.BindHost, strconv.Itoa(s.Options.Port)))
 	if err != nil {
 		s.Runtime.SetWebState("", err.Error())
 		return err
 	}
 	defer listener.Close()
-	s.Runtime.SetWebState(s.Access.URL, "")
+	s.Runtime.SetWebState(initialAccess.URL, "")
+	if initialAccess.Mode == "local" && !s.Options.NoTailscale && !s.Options.LAN {
+		go s.retryTailscaleStartup(runCtx)
+	}
 
 	token, err := s.State.Token()
 	if err != nil {
@@ -267,13 +290,65 @@ func (s *Server) forwardEvents(events <-chan rt.Event) {
 	}
 }
 
+func (s *Server) currentAccess() Access {
+	s.accessMu.RLock()
+	defer s.accessMu.RUnlock()
+	return s.Access
+}
+
+func (s *Server) setAccess(access Access) {
+	s.accessMu.Lock()
+	s.Access = access
+	s.accessMu.Unlock()
+}
+
+func (s *Server) retryTailscaleStartup(ctx context.Context) {
+	for _, delay := range tailscaleRetryDelays {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		next := buildAccess(ctx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
+		if ctx.Err() != nil {
+			return
+		}
+		if next.serveConflict {
+			s.logf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
+			return
+		}
+		switch next.Mode {
+		case "tailscale-serve":
+			s.setAccess(next)
+			_ = os.WriteFile(filepath.Join(s.DataDir, "serve.url"), []byte(next.URL), 0o600)
+			if s.Runtime != nil {
+				s.Runtime.SetWebState(next.URL, "")
+				s.logf("tailscale ready; upgraded access to %s (%s)", next.Mode, next.URL)
+			}
+			return
+		case "tailscale-ip":
+			s.logf("tailscale serve configuration failed (%s); will retry if attempts remain", next.Warning)
+		}
+	}
+	s.logf("tailscale still unavailable after %d startup retries; staying in local mode", len(tailscaleRetryDelays))
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.Runtime != nil && s.Runtime.Logger != nil {
+		s.Runtime.Logger.Printf(format, args...)
+	}
+}
+
 func (s *Server) printBanner(token string) {
-	urlWithToken := strings.TrimSuffix(s.Access.URL, "/") + "/#token=" + token
+	access := s.currentAccess()
+	urlWithToken := strings.TrimSuffix(access.URL, "/") + "/#token=" + token
 	fmt.Printf("TokenPulse %s\n", version.String())
-	fmt.Printf("Access: %s\n", s.Access.Mode)
+	fmt.Printf("Access: %s\n", access.Mode)
 	fmt.Printf("Pairing URL: %s\n", urlWithToken)
-	if s.Access.Warning != "" {
-		fmt.Printf("%s\n", s.Access.Warning)
+	if access.Warning != "" {
+		fmt.Printf("%s\n", access.Warning)
 	}
 	if code, err := qrcode.New(urlWithToken, qrcode.Medium); err == nil {
 		fmt.Println(code.ToSmallString(false))
@@ -313,10 +388,11 @@ func (s *Server) hostAccepted(host string) bool {
 		name = parsed
 	}
 	name = strings.ToLower(strings.TrimSuffix(strings.Trim(name, "[]"), "."))
-	if s.Access.Hosts[name] {
+	access := s.currentAccess()
+	if access.Hosts[name] {
 		return true
 	}
-	for allowed, ok := range s.Access.Hosts {
+	for allowed, ok := range access.Hosts {
 		if ok && strings.ToLower(strings.TrimSuffix(strings.Trim(allowed, "[]"), ".")) == name {
 			return true
 		}
@@ -399,11 +475,11 @@ func (s *Server) originAccepted(r *http.Request) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if scheme != s.expectedScheme() {
-		return false
-	}
 	originHost, originPort, ok := splitHostPort(parsed.Host, scheme)
 	if !ok {
+		return false
+	}
+	if !s.schemeAccepted(scheme, originHost) {
 		return false
 	}
 	requestHost, requestPort, ok := splitHostPort(r.Host, scheme)
@@ -413,13 +489,18 @@ func (s *Server) originAccepted(r *http.Request) bool {
 	return originHost == requestHost && originPort == requestPort && s.hostAccepted(originHost)
 }
 
+func (s *Server) schemeAccepted(scheme, host string) bool {
+	return scheme == s.expectedScheme() || (scheme == "http" && isLoopbackHost(host))
+}
+
 func (s *Server) expectedScheme() string {
-	if s.Access.URL != "" {
-		if parsed, err := url.Parse(s.Access.URL); err == nil && parsed.Scheme != "" {
+	access := s.currentAccess()
+	if access.URL != "" {
+		if parsed, err := url.Parse(access.URL); err == nil && parsed.Scheme != "" {
 			return strings.ToLower(parsed.Scheme)
 		}
 	}
-	if s.Access.HTTPS {
+	if access.HTTPS {
 		return "https"
 	}
 	return "http"
@@ -936,7 +1017,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	cookie := &http.Cookie{
 		Name: "tokenpulse_session", Value: session, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, MaxAge: 400 * 24 * 60 * 60, Secure: s.Access.HTTPS,
+		SameSite: http.SameSiteStrictMode, MaxAge: 400 * 24 * 60 * 60, Secure: s.currentAccess().HTTPS,
 	}
 	http.SetCookie(w, cookie)
 	writeJSON(w, map[string]bool{"paired": true})

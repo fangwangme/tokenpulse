@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -8,25 +9,37 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const tailscaleCommandTimeout = 15 * time.Second
+
+var execTailscale = runTailscale
+
+func runTailscale(ctx context.Context, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
+	defer cancel()
+	return exec.CommandContext(cmdCtx, "tailscale", args...).Output()
+}
 
 type TailscaleInfo struct {
 	DNSName string
 	IPs     []string
 }
 
-func tailscaleStatus() (TailscaleInfo, bool) {
-	out, err := exec.Command("tailscale", "status", "--json").Output()
+func tailscaleStatus(ctx context.Context) (TailscaleInfo, bool) {
+	out, err := execTailscale(ctx, "status", "--json")
 	if err != nil {
 		return TailscaleInfo{}, false
 	}
 	var parsed struct {
-		Self struct {
+		BackendState string `json:"BackendState"`
+		Self         struct {
 			DNSName      string   `json:"DNSName"`
 			TailscaleIPs []string `json:"TailscaleIPs"`
 		} `json:"Self"`
 	}
-	if json.Unmarshal(out, &parsed) != nil || parsed.Self.DNSName == "" {
+	if json.Unmarshal(out, &parsed) != nil || parsed.BackendState != "Running" || parsed.Self.DNSName == "" {
 		return TailscaleInfo{}, false
 	}
 	return TailscaleInfo{
@@ -35,12 +48,10 @@ func tailscaleStatus() (TailscaleInfo, bool) {
 	}, true
 }
 
-// serveTarget reports what the HTTPS port proxies to. found=false means the
-// port is unused.
-func serveTarget(httpsPort int) (target string, found bool) {
-	out, err := exec.Command("tailscale", "serve", "status", "--json").Output()
+func serveTarget(ctx context.Context, httpsPort int) (target string, found bool, err error) {
+	out, err := execTailscale(ctx, "serve", "status", "--json")
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	var parsed struct {
 		Web map[string]struct {
@@ -49,8 +60,8 @@ func serveTarget(httpsPort int) (target string, found bool) {
 			} `json:"Handlers"`
 		} `json:"Web"`
 	}
-	if json.Unmarshal(out, &parsed) != nil {
-		return "", false
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return "", false, err
 	}
 	suffix := ":" + strconv.Itoa(httpsPort)
 	for key, entry := range parsed.Web {
@@ -58,27 +69,28 @@ func serveTarget(httpsPort int) (target string, found bool) {
 			continue
 		}
 		if handler, ok := entry.Handlers["/"]; ok {
-			return handler.Proxy, true
+			return handler.Proxy, true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
-func configureServe(httpsPort, localPort int) error {
-	_, err := exec.Command("tailscale", "serve", "--bg", fmt.Sprintf("--https=%d", httpsPort), strconv.Itoa(localPort)).Output()
+func configureServe(ctx context.Context, httpsPort, localPort int) error {
+	_, err := execTailscale(ctx, "serve", "--bg", fmt.Sprintf("--https=%d", httpsPort), strconv.Itoa(localPort))
 	return err
 }
 
 type Access struct {
-	Mode     string
-	URL      string
-	HTTPS    bool
-	BindHost string
-	Hosts    map[string]bool
-	Warning  string
+	Mode          string
+	URL           string
+	HTTPS         bool
+	BindHost      string
+	Hosts         map[string]bool
+	Warning       string
+	serveConflict bool
 }
 
-func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
+func buildAccess(ctx context.Context, port, httpsPort int, noTailscale, lan bool) Access {
 	hosts := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
 	if lan {
 		access := Access{Mode: "LAN", BindHost: "0.0.0.0", Hosts: hosts}
@@ -96,7 +108,7 @@ func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
 	if noTailscale {
 		return Access{Mode: "local", BindHost: "127.0.0.1", URL: fmt.Sprintf("http://localhost:%d/", port), Hosts: hosts}
 	}
-	info, ok := tailscaleStatus()
+	info, ok := tailscaleStatus(ctx)
 	if !ok {
 		return Access{Mode: "local", BindHost: "127.0.0.1", URL: fmt.Sprintf("http://localhost:%d/", port), Hosts: hosts}
 	}
@@ -104,7 +116,12 @@ func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
 	for _, ip := range info.IPs {
 		hosts[ip] = true
 	}
-	if target, found := serveTarget(httpsPort); found {
+	target, found, err := serveTarget(ctx, httpsPort)
+	if err != nil {
+		return tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
+			"Tailscale Serve status could not be checked: %v. Run `tailscale serve --bg --https=%d %d`.", err, httpsPort, port))
+	}
+	if found {
 		if isLocalServeTarget(target, port) {
 			url := fmt.Sprintf("https://%s:%d/", info.DNSName, httpsPort)
 			if httpsPort == 443 {
@@ -112,11 +129,13 @@ func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
 			}
 			return Access{Mode: "tailscale-serve", BindHost: "127.0.0.1", URL: url, HTTPS: true, Hosts: hosts}
 		}
-		return tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
+		access := tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
 			"Tailscale Serve already maps HTTPS %d to %s; not overwriting it. "+
 				"Run `tailscale serve --bg --https=%d %d` to use HTTPS.", httpsPort, target, httpsPort, port))
+		access.serveConflict = true
+		return access
 	}
-	if err := configureServe(httpsPort, port); err != nil {
+	if err := configureServe(ctx, httpsPort, port); err != nil {
 		return tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
 			"Tailscale Serve could not be configured: %v. Run `tailscale serve --bg --https=%d %d`.", err, httpsPort, port))
 	}
@@ -193,6 +212,9 @@ func isLocalServeTarget(target string, port int) bool {
 	if targetPort != strconv.Itoa(port) {
 		return false
 	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
+	return isLoopbackHost(strings.ToLower(strings.Trim(host, "[]")))
+}
+
+func isLoopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }

@@ -147,8 +147,9 @@ earlier companion app's `4100`/`8443` so both can run.
 
 Startup resolves one access mode, in this order:
 
-1. **Tailscale Serve** (default). `tailscale status --json` gives the machine's
-   DNS name and Tailscale IPv4. `tailscale serve status --json` is checked for
+1. **Tailscale Serve** (default). `tailscale status --json` must report
+   `BackendState == "Running"` and a non-empty DNS name, along with the
+   machine's Tailscale IPv4. `tailscale serve status --json` is checked for
    the HTTPS port: when `/` already proxies to `127.0.0.1:<port>` it is used;
    when the port is unused, `serve` runs `tailscale serve --bg
    --https=<https-port> <port>`. `serve` binds `127.0.0.1` only, and the URL is
@@ -159,6 +160,26 @@ Startup resolves one access mode, in this order:
    enable Serve.
 3. **Localhost.** Without Tailscale, `serve` binds `127.0.0.1` and says the
    phone cannot reach it.
+
+When default startup (neither `--no-tailscale` nor `--lan`) lands in
+**Localhost** because Tailscale is not yet ready, `serve` still listens on
+`127.0.0.1` immediately and retries Tailscale detection in the background up to
+5 times at `2s`, `5s`, `15s`, `30s`, and `60s` (stopping early on shutdown):
+
+- When a retry resolves to **Tailscale Serve**, `serve` upgrades in place
+  without restarting its `127.0.0.1` TCP listener: it atomically updates the
+  accepted `Host` allowlist, HTTPS/scheme state (including `Secure` session
+  cookies), `<data dir>/serve.url`, and runtime `webUrl`, then stops retrying.
+- When a retry finds Tailscale running with a foreign Serve mapping already on
+  the HTTPS port (`tailscale-ip`), `serve` keeps its existing `127.0.0.1`
+  listener in **Localhost** mode without overwriting the foreign mapping, logs
+  the warning, and stops retrying. Transient `tailscale serve --bg`
+  configuration failures continue using the remaining retry attempts.
+- Loopback origins (`localhost`, `127.0.0.1`, `::1`) continue to accept `http`
+  after an upgrade to **Tailscale Serve** so existing local browser sessions do
+  not break, while non-loopback hosts still require the active HTTPS scheme.
+- After 5 failed retries, background retries stop permanently and `serve` stays
+  in **Localhost** mode.
 
 `--no-tailscale` skips 1 and 2. `--lan` skips 1 and 2 as well (it never
 configures Tailscale Serve), binds all interfaces, prints the LAN URL, and
