@@ -315,6 +315,10 @@ func (s *Server) retryTailscaleStartup(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if next.serveConflict {
+			s.logf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
+			return
+		}
 		switch next.Mode {
 		case "tailscale-serve":
 			s.setAccess(next)
@@ -325,10 +329,6 @@ func (s *Server) retryTailscaleStartup(ctx context.Context) {
 			}
 			return
 		case "tailscale-ip":
-			if next.serveConflict {
-				s.logf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
-				return
-			}
 			s.logf("tailscale serve configuration failed (%s); will retry if attempts remain", next.Warning)
 		}
 	}

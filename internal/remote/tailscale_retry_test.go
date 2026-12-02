@@ -178,6 +178,28 @@ func TestTailscaleStartupRetryConflictAndTransientConfigure(t *testing.T) {
 			t.Fatalf("bgCalls=%d mode=%q, want 2, tailscale-serve", bgCalls.Load(), srv.currentAccess().Mode)
 		}
 	})
+
+	t.Run("does not overwrite serve on status error", func(t *testing.T) {
+		var statusCalls, bgCalls atomic.Int32
+		stubTailscale(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}, func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "status" {
+				return []byte(`{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}`), nil
+			}
+			if args[0] == "serve" && args[1] == "status" {
+				if statusCalls.Add(1) == 1 {
+					return nil, errors.New("serve status timeout")
+				}
+				return fmt.Appendf(nil, `{"Web":{"box.tail.ts.net:%d":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%d"}}}}}`, httpsPort, port), nil
+			}
+			bgCalls.Add(1)
+			return nil, nil
+		})
+		srv := newLocalTestServer(t, port, httpsPort)
+		srv.retryTailscaleStartup(context.Background())
+		if bgCalls.Load() != 0 || srv.currentAccess().Mode != "tailscale-serve" {
+			t.Fatalf("bgCalls=%d mode=%q, want 0, tailscale-serve", bgCalls.Load(), srv.currentAccess().Mode)
+		}
+	})
 }
 
 func TestTailscaleStartupRetryBudget(t *testing.T) {
