@@ -69,6 +69,11 @@ yellow number.
 Whether bars show remaining or used share is the `quota_display_mode` setting,
 not a page toggle; the bar, the time marker and the legend all follow it.
 
+Every window that has a pace draws its expected marker on the gauge in both
+display modes, including when the marker falls inside the filled share. In
+`used` mode the marker sits at `expected`; in `remaining` mode it sits at
+`100 - expected`. A window without a pace draws no marker.
+
 ## Credentials are read-only
 
 TokenPulse never refreshes, rotates or writes an agent's credentials. A
