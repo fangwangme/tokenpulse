@@ -14,15 +14,21 @@ import (
 
 const tailscaleCommandTimeout = 5 * time.Second
 
+var execTailscale = runTailscale
+
+func runTailscale(ctx context.Context, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
+	defer cancel()
+	return exec.CommandContext(cmdCtx, "tailscale", args...).Output()
+}
+
 type TailscaleInfo struct {
 	DNSName string
 	IPs     []string
 }
 
 func tailscaleStatus(ctx context.Context) (TailscaleInfo, bool) {
-	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "tailscale", "status", "--json").Output()
+	out, err := execTailscale(ctx, "status", "--json")
 	if err != nil {
 		return TailscaleInfo{}, false
 	}
@@ -43,9 +49,7 @@ func tailscaleStatus(ctx context.Context) (TailscaleInfo, bool) {
 }
 
 func serveTarget(ctx context.Context, httpsPort int) (target string, found bool) {
-	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "tailscale", "serve", "status", "--json").Output()
+	out, err := execTailscale(ctx, "serve", "status", "--json")
 	if err != nil {
 		return "", false
 	}
@@ -72,9 +76,7 @@ func serveTarget(ctx context.Context, httpsPort int) (target string, found bool)
 }
 
 func configureServe(ctx context.Context, httpsPort, localPort int) error {
-	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
-	defer cancel()
-	_, err := exec.CommandContext(cmdCtx, "tailscale", "serve", "--bg", fmt.Sprintf("--https=%d", httpsPort), strconv.Itoa(localPort)).Output()
+	_, err := execTailscale(ctx, "serve", "--bg", fmt.Sprintf("--https=%d", httpsPort), strconv.Itoa(localPort))
 	return err
 }
 
@@ -205,6 +207,9 @@ func isLocalServeTarget(target string, port int) bool {
 	if targetPort != strconv.Itoa(port) {
 		return false
 	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
+	return isLoopbackHost(strings.ToLower(strings.Trim(host, "[]")))
+}
+
+func isLoopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }

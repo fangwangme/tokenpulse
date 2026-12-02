@@ -63,8 +63,6 @@ type Server struct {
 	stopOnce      sync.Once
 	httpServer    *http.Server
 	unixServer    *http.Server
-	retryDelays   []time.Duration
-	probeAccess   func(ctx context.Context, port, httpsPort int, noTailscale, lan bool) Access
 }
 
 var tailscaleRetryDelays = []time.Duration{
@@ -170,7 +168,7 @@ func (s *Server) Run() error {
 		}
 	}()
 
-	initialAccess := s.resolveAccess(runCtx)
+	initialAccess := buildAccess(runCtx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
 	s.setAccess(initialAccess)
 	_ = os.WriteFile(filepath.Join(s.DataDir, "serve.url"), []byte(initialAccess.URL), 0o600)
 	listener, err := net.Listen("tcp", net.JoinHostPort(initialAccess.BindHost, strconv.Itoa(s.Options.Port)))
@@ -180,7 +178,7 @@ func (s *Server) Run() error {
 	}
 	defer listener.Close()
 	s.Runtime.SetWebState(initialAccess.URL, "")
-	if shouldRetryTailscaleStartup(initialAccess, s.Options) {
+	if initialAccess.Mode == "local" && !s.Options.NoTailscale && !s.Options.LAN {
 		go s.retryTailscaleStartup(runCtx)
 	}
 
@@ -304,34 +302,16 @@ func (s *Server) setAccess(access Access) {
 	s.accessMu.Unlock()
 }
 
-func (s *Server) resolveAccess(ctx context.Context) Access {
-	if s.probeAccess != nil {
-		return s.probeAccess(ctx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
-	}
-	return buildAccess(ctx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
-}
-
-func shouldRetryTailscaleStartup(access Access, opts Options) bool {
-	return access.Mode == "local" && !opts.NoTailscale && !opts.LAN
-}
-
 func (s *Server) retryTailscaleStartup(ctx context.Context) {
-	delays := s.retryDelays
-	if len(delays) == 0 {
-		delays = tailscaleRetryDelays
-	}
-	for _, delay := range delays {
+	for _, delay := range tailscaleRetryDelays {
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-s.stop:
-			timer.Stop()
-			return
 		case <-timer.C:
 		}
-		next := s.resolveAccess(ctx)
+		next := buildAccess(ctx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
 		if ctx.Err() != nil {
 			return
 		}
@@ -341,25 +321,23 @@ func (s *Server) retryTailscaleStartup(ctx context.Context) {
 			_ = os.WriteFile(filepath.Join(s.DataDir, "serve.url"), []byte(next.URL), 0o600)
 			if s.Runtime != nil {
 				s.Runtime.SetWebState(next.URL, "")
-				if s.Runtime.Logger != nil {
-					s.Runtime.Logger.Printf("tailscale ready; upgraded access to %s (%s)", next.Mode, next.URL)
-				}
+				s.logf("tailscale ready; upgraded access to %s (%s)", next.Mode, next.URL)
 			}
 			return
 		case "tailscale-ip":
 			if next.serveConflict {
-				if s.Runtime != nil && s.Runtime.Logger != nil {
-					s.Runtime.Logger.Printf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
-				}
+				s.logf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
 				return
 			}
-			if s.Runtime != nil && s.Runtime.Logger != nil {
-				s.Runtime.Logger.Printf("tailscale serve configuration failed (%s); will retry if attempts remain", next.Warning)
-			}
+			s.logf("tailscale serve configuration failed (%s); will retry if attempts remain", next.Warning)
 		}
 	}
+	s.logf("tailscale still unavailable after %d startup retries; staying in local mode", len(tailscaleRetryDelays))
+}
+
+func (s *Server) logf(format string, args ...any) {
 	if s.Runtime != nil && s.Runtime.Logger != nil {
-		s.Runtime.Logger.Printf("tailscale still unavailable after %d startup retries; staying in local mode", len(delays))
+		s.Runtime.Logger.Printf(format, args...)
 	}
 }
 
@@ -512,14 +490,7 @@ func (s *Server) originAccepted(r *http.Request) bool {
 }
 
 func (s *Server) schemeAccepted(scheme, host string) bool {
-	if scheme == s.expectedScheme() {
-		return true
-	}
-	return scheme == "http" && isLoopbackHost(host)
-}
-
-func isLoopbackHost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	return scheme == s.expectedScheme() || (scheme == "http" && isLoopbackHost(host))
 }
 
 func (s *Server) expectedScheme() string {

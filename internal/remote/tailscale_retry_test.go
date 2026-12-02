@@ -1,339 +1,200 @@
 package remote
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
-func reservePort(t *testing.T) int {
+func stubTailscale(t *testing.T, delays []time.Duration, fn func(ctx context.Context, args ...string) ([]byte, error)) {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-	return port
-}
-
-func writeFakeTailscale(t *testing.T, scriptBody string) (string, string) {
-	t.Helper()
-	binDir := t.TempDir()
-	stateFile := filepath.Join(binDir, "calls")
-	script := "#!/bin/sh\n" +
-		"STATE_FILE=" + strconv.Quote(stateFile) + "\n" +
-		scriptBody + "\n"
-	path := filepath.Join(binDir, "tailscale")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return path, stateFile
-}
-
-func startRetryTestServer(t *testing.T, port, httpsPort int) (*Server, string, <-chan error) {
-	t.Helper()
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.toml")
-	cfg := `[display]
-refresh_quota = false
-auto_refresh_secs = 900
-scan_antigravity = false
-
-[providers.claude]
-enabled = false
-
-[providers.codex]
-enabled = false
-
-[providers.opencode]
-enabled = false
-`
-	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", dir)
-	t.Setenv("TOKENPULSE_ENV", "test")
-	t.Setenv("TOKENPULSE_DATA_DIR", dir)
-	t.Setenv("TOKENPULSE_CONFIG_PATH", cfgPath)
-
-	srv, err := NewServer(Options{
-		Port:      port,
-		HTTPSPort: httpsPort,
-		Quiet:     true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- srv.Run()
-	}()
-
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			break
-		}
-		select {
-		case runErr := <-done:
-			t.Fatalf("server exited early: %v", runErr)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("server did not start listening on %s", addr)
-		}
-		time.Sleep(25 * time.Millisecond)
+	prevExec := execTailscale
+	prevDelays := tailscaleRetryDelays
+	execTailscale = fn
+	if delays != nil {
+		tailscaleRetryDelays = delays
 	}
 	t.Cleanup(func() {
-		srv.Shutdown()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
+		execTailscale = prevExec
+		tailscaleRetryDelays = prevDelays
 	})
-	return srv, dir, done
 }
 
-func httpGetWithHost(port int, host, path string) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), nil)
-	if err != nil {
-		return nil, err
+func newLocalTestServer(t *testing.T, port, httpsPort int) *Server {
+	t.Helper()
+	srv := testServer(t)
+	srv.Options = Options{Port: port, HTTPSPort: httpsPort}
+	srv.Access = Access{
+		Mode:     "local",
+		BindHost: "127.0.0.1",
+		URL:      fmt.Sprintf("http://localhost:%d/", port),
+		Hosts:    map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true},
 	}
-	req.Host = host
-	client := &http.Client{Timeout: 2 * time.Second}
-	return client.Do(req)
+	return srv
 }
 
-func TestTailscaleStartupRetryUpgradesInPlace(t *testing.T) {
-	port := reservePort(t)
-	httpsPort := 18444
-	readyFile := filepath.Join(t.TempDir(), "ready")
-
-	script := fmt.Sprintf(`
-if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
-  if [ ! -f %s ]; then
-    exit 1
-  fi
-  printf '{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}'
-  exit 0
-fi
-if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
-  printf '{"Web":{"box.tail.ts.net:%d":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%d"}}}}}'
-  exit 0
-fi
-exit 1
-`, strconv.Quote(readyFile), httpsPort, port)
-	writeFakeTailscale(t, script)
-
-	srv, dir, _ := startRetryTestServer(t, port, httpsPort)
-
-	resp, err := httpGetWithHost(port, fmt.Sprintf("box.tail.ts.net:%d", httpsPort), "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("initial tailscale host status = %d, want 403", resp.StatusCode)
-	}
-
-	if err := os.WriteFile(readyFile, []byte("ok"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	wantURL := fmt.Sprintf("https://box.tail.ts.net:%d/", httpsPort)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		r, err := httpGetWithHost(port, fmt.Sprintf("box.tail.ts.net:%d", httpsPort), "/")
-		if err == nil {
-			code := r.StatusCode
-			_ = r.Body.Close()
-			if code == http.StatusOK {
-				break
+func TestTailscaleStartupRetryUpgradesInPlaceAndKeepsLocalhostSession(t *testing.T) {
+	const (
+		port      = 14120
+		httpsPort = 18444
+	)
+	var statusCalls atomic.Int32
+	stubTailscale(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}, func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "status" && args[1] == "--json" {
+			switch statusCalls.Add(1) {
+			case 1:
+				return nil, errors.New("tailscaled starting")
+			case 2:
+				return []byte(`{"BackendState":"Starting","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}`), nil
+			default:
+				return []byte(`{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}`), nil
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("server did not upgrade to tailscale-serve within deadline; webURL=%q", srv.Runtime.Status().WebURL)
+		if len(args) >= 3 && args[0] == "serve" && args[1] == "status" {
+			return fmt.Appendf(nil, `{"Web":{"box.tail.ts.net:%d":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%d"}}}}}`, httpsPort, port), nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		return nil, errors.New("unexpected command")
+	})
+
+	srv := newLocalTestServer(t, port, httpsPort)
+	token, _ := srv.State.Token()
+
+	pairLocal := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://localhost:%d/api/pair", port), strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)))
+	pairLocal.Host = fmt.Sprintf("localhost:%d", port)
+	localRec := perform(srv, pairLocal)
+	if localRec.Code != http.StatusOK {
+		t.Fatalf("local pair = %d", localRec.Code)
+	}
+	localCookie := localRec.Result().Cookies()[0]
+
+	pre := httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://box.tail.ts.net:%d/", httpsPort), nil)
+	pre.Host = fmt.Sprintf("box.tail.ts.net:%d", httpsPort)
+	if rec := perform(srv, pre); rec.Code != http.StatusForbidden {
+		t.Fatalf("pre-upgrade tailnet status = %d, want 403", rec.Code)
 	}
 
-	rawURL, err := os.ReadFile(filepath.Join(dir, "serve.url"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.TrimSpace(string(rawURL)); got != wantURL {
-		t.Fatalf("serve.url = %q, want %q", got, wantURL)
+	srv.retryTailscaleStartup(context.Background())
+
+	wantURL := fmt.Sprintf("https://box.tail.ts.net:%d/", httpsPort)
+	rawURL, err := os.ReadFile(filepath.Join(srv.DataDir, "serve.url"))
+	if err != nil || strings.TrimSpace(string(rawURL)) != wantURL {
+		t.Fatalf("serve.url = %q (%v), want %q", strings.TrimSpace(string(rawURL)), err, wantURL)
 	}
 	if got := srv.Runtime.Status().WebURL; got != wantURL {
 		t.Fatalf("Runtime.Status().WebURL = %q, want %q", got, wantURL)
 	}
-
-	token, err := srv.State.Token()
-	if err != nil {
-		t.Fatal(err)
+	if rec := perform(srv, pre); rec.Code != http.StatusOK {
+		t.Fatalf("post-upgrade tailnet status = %d, want 200", rec.Code)
 	}
-	pairReq, err := http.NewRequest(
-		http.MethodPost,
-		fmt.Sprintf("http://127.0.0.1:%d/api/pair", port),
-		strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)),
+
+	pairTailnet := httptest.NewRequest(http.MethodPost, fmt.Sprintf("https://box.tail.ts.net:%d/api/pair", httpsPort), strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)))
+	pairTailnet.Host = fmt.Sprintf("box.tail.ts.net:%d", httpsPort)
+	tailnetRec := perform(srv, pairTailnet)
+	if tailnetRec.Code != http.StatusOK || !tailnetRec.Result().Cookies()[0].Secure {
+		t.Fatalf("post-upgrade pair = %d cookies=%+v, want 200 Secure", tailnetRec.Code, tailnetRec.Result().Cookies())
+	}
+
+	body := `{"display.quota_display_mode":"used"}`
+	localPatch := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("http://localhost:%d/api/settings", port), strings.NewReader(body))
+	localPatch.Host = fmt.Sprintf("localhost:%d", port)
+	localPatch.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", port))
+	localPatch.AddCookie(localCookie)
+	if rec := perform(srv, localPatch); rec.Code != http.StatusOK {
+		t.Fatalf("localhost PATCH after upgrade = %d, want 200", rec.Code)
+	}
+
+	tailnetHTTP := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("http://box.tail.ts.net:%d/api/settings", httpsPort), strings.NewReader(body))
+	tailnetHTTP.Host = fmt.Sprintf("box.tail.ts.net:%d", httpsPort)
+	tailnetHTTP.Header.Set("Origin", fmt.Sprintf("http://box.tail.ts.net:%d", httpsPort))
+	tailnetHTTP.AddCookie(localCookie)
+	if rec := perform(srv, tailnetHTTP); rec.Code != http.StatusForbidden {
+		t.Fatalf("tailnet http PATCH = %d, want 403", rec.Code)
+	}
+
+	wsSrv := httptest.NewServer(srv.rootHandler())
+	defer wsSrv.Close()
+	header := http.Header{"Origin": {wsSrv.URL}, "Cookie": {"tokenpulse_session=" + localCookie.Value}}
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(wsSrv.URL, "http")+"/ws", header)
+	if err != nil {
+		t.Fatalf("localhost WS after upgrade failed: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestTailscaleStartupRetryConflictAndTransientConfigure(t *testing.T) {
+	const (
+		port      = 14120
+		httpsPort = 18444
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pairReq.Host = fmt.Sprintf("box.tail.ts.net:%d", httpsPort)
-	pairResp, err := (&http.Client{Timeout: 2 * time.Second}).Do(pairReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pairResp.Body.Close()
-	if pairResp.StatusCode != http.StatusOK {
-		t.Fatalf("pair status = %d, want 200", pairResp.StatusCode)
-	}
-	var sessionCookie *http.Cookie
-	for _, c := range pairResp.Cookies() {
-		if c.Name == "tokenpulse_session" {
-			sessionCookie = c
+
+	t.Run("stops on foreign serve target", func(t *testing.T) {
+		var statusCalls, bgCalls atomic.Int32
+		stubTailscale(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}, func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "status" {
+				statusCalls.Add(1)
+				return []byte(`{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}`), nil
+			}
+			if args[0] == "serve" && args[1] == "status" {
+				return fmt.Appendf(nil, `{"Web":{"box.tail.ts.net:%d":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}`, httpsPort), nil
+			}
+			bgCalls.Add(1)
+			return nil, nil
+		})
+		srv := newLocalTestServer(t, port, httpsPort)
+		srv.retryTailscaleStartup(context.Background())
+		if statusCalls.Load() != 1 || bgCalls.Load() != 0 || srv.currentAccess().Mode != "local" {
+			t.Fatalf("statusCalls=%d bgCalls=%d mode=%q, want 1, 0, local", statusCalls.Load(), bgCalls.Load(), srv.currentAccess().Mode)
 		}
-	}
-	if sessionCookie == nil || !sessionCookie.Secure {
-		t.Fatalf("session cookie = %+v, want Secure=true after upgrade", sessionCookie)
-	}
+	})
+
+	t.Run("retries transient serve --bg failure", func(t *testing.T) {
+		var bgCalls atomic.Int32
+		stubTailscale(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}, func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "status" {
+				return []byte(`{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}`), nil
+			}
+			if args[0] == "serve" && args[1] == "status" {
+				return []byte(`{}`), nil
+			}
+			if bgCalls.Add(1) == 1 {
+				return nil, errors.New("transient error")
+			}
+			return nil, nil
+		})
+		srv := newLocalTestServer(t, port, httpsPort)
+		srv.retryTailscaleStartup(context.Background())
+		if bgCalls.Load() != 2 || srv.currentAccess().Mode != "tailscale-serve" {
+			t.Fatalf("bgCalls=%d mode=%q, want 2, tailscale-serve", bgCalls.Load(), srv.currentAccess().Mode)
+		}
+	})
 }
 
-func TestTailscaleStartupRetryIgnoresNonRunningBackend(t *testing.T) {
-	port := reservePort(t)
-	httpsPort := 18445
-	readyFile := filepath.Join(t.TempDir(), "ready")
-
-	script := fmt.Sprintf(`
-if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
-  if [ ! -f %s ]; then
-    printf '{"BackendState":"Starting","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}'
-    exit 0
-  fi
-  printf '{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}'
-  exit 0
-fi
-if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
-  printf '{"Web":{"box.tail.ts.net:%d":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%d"}}}}}'
-  exit 0
-fi
-exit 1
-`, strconv.Quote(readyFile), httpsPort, port)
-	writeFakeTailscale(t, script)
-
-	srv, _, _ := startRetryTestServer(t, port, httpsPort)
-
-	resp, err := httpGetWithHost(port, fmt.Sprintf("box.tail.ts.net:%d", httpsPort), "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("status while BackendState=Starting was %d, want 403 (local fallback)", resp.StatusCode)
+func TestTailscaleStartupRetryBudget(t *testing.T) {
+	want := []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second}
+	if !reflect.DeepEqual(tailscaleRetryDelays, want) {
+		t.Fatalf("tailscaleRetryDelays = %v, want %v", tailscaleRetryDelays, want)
 	}
 
-	if err := os.WriteFile(readyFile, []byte("ok"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	var calls atomic.Int32
+	stubTailscale(t, []time.Duration{2 * time.Millisecond, 2 * time.Millisecond, 2 * time.Millisecond, 2 * time.Millisecond, 2 * time.Millisecond}, func(_ context.Context, _ ...string) ([]byte, error) {
+		calls.Add(1)
+		return nil, errors.New("unavailable")
+	})
 
-	wantURL := fmt.Sprintf("https://box.tail.ts.net:%d/", httpsPort)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if srv.Runtime.Status().WebURL == wantURL {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("did not upgrade once BackendState became Running; webURL=%q", srv.Runtime.Status().WebURL)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func TestTailscaleStartupRetryStopsOnTailscaleIP(t *testing.T) {
-	port := reservePort(t)
-	httpsPort := 18446
-	bgMarker := filepath.Join(t.TempDir(), "serve-bg-called")
-
-	script := fmt.Sprintf(`
-if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
-  count=0
-  if [ -f "$STATE_FILE" ]; then count=$(cat "$STATE_FILE"); fi
-  count=$((count + 1))
-  printf '%%s' "$count" > "$STATE_FILE"
-  if [ "$count" -eq 1 ]; then
-    exit 1
-  fi
-  printf '{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}'
-  exit 0
-fi
-if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
-  printf '{"Web":{"box.tail.ts.net:%d":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}'
-  exit 0
-fi
-if [ "$1" = "serve" ] && [ "$2" = "--bg" ]; then
-  touch %s
-  exit 0
-fi
-exit 1
-`, httpsPort, strconv.Quote(bgMarker))
-	_, stateFile := writeFakeTailscale(t, script)
-
-	srv, dir, _ := startRetryTestServer(t, port, httpsPort)
-
-	deadline := time.Now().Add(6 * time.Second)
-	for {
-		raw, err := os.ReadFile(stateFile)
-		if err == nil && strings.TrimSpace(string(raw)) != "" && strings.TrimSpace(string(raw)) != "1" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected at least one background retry after local startup; calls=%q", string(raw))
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	time.Sleep(6 * time.Second)
-
-	rawCalls, err := os.ReadFile(stateFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.TrimSpace(string(rawCalls)); got != "2" {
-		t.Fatalf("tailscale status calls = %q, want 2 (stop retrying after tailscale-ip)", got)
-	}
-	if _, err := os.Stat(bgMarker); err == nil {
-		t.Fatal("tailscale serve --bg was called despite foreign serve target")
-	}
-
-	wantLocal := fmt.Sprintf("http://localhost:%d/", port)
-	rawURL, err := os.ReadFile(filepath.Join(dir, "serve.url"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.TrimSpace(string(rawURL)); got != wantLocal {
-		t.Fatalf("serve.url = %q, want %q", got, wantLocal)
-	}
-	if got := srv.Runtime.Status().WebURL; got != wantLocal {
-		t.Fatalf("Runtime.Status().WebURL = %q, want %q", got, wantLocal)
-	}
-	resp, err := httpGetWithHost(port, fmt.Sprintf("box.tail.ts.net:%d", httpsPort), "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("tailscale host status = %d, want 403 while staying local", resp.StatusCode)
+	srv := newLocalTestServer(t, 14120, 18444)
+	srv.retryTailscaleStartup(context.Background())
+	if calls.Load() != 5 || srv.currentAccess().Mode != "local" {
+		t.Fatalf("calls=%d mode=%q, want 5, local", calls.Load(), srv.currentAccess().Mode)
 	}
 }
