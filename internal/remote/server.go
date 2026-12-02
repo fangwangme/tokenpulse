@@ -347,10 +347,15 @@ func (s *Server) retryTailscaleStartup(ctx context.Context) {
 			}
 			return
 		case "tailscale-ip":
-			if s.Runtime != nil && s.Runtime.Logger != nil {
-				s.Runtime.Logger.Printf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
+			if next.serveConflict {
+				if s.Runtime != nil && s.Runtime.Logger != nil {
+					s.Runtime.Logger.Printf("tailscale ready but cannot switch listener in place (%s); staying in local mode", next.Warning)
+				}
+				return
 			}
-			return
+			if s.Runtime != nil && s.Runtime.Logger != nil {
+				s.Runtime.Logger.Printf("tailscale serve configuration failed (%s); will retry if attempts remain", next.Warning)
+			}
 		}
 	}
 	if s.Runtime != nil && s.Runtime.Logger != nil {
@@ -492,11 +497,11 @@ func (s *Server) originAccepted(r *http.Request) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if scheme != s.expectedScheme() {
-		return false
-	}
 	originHost, originPort, ok := splitHostPort(parsed.Host, scheme)
 	if !ok {
+		return false
+	}
+	if !s.schemeAccepted(scheme, originHost) {
 		return false
 	}
 	requestHost, requestPort, ok := splitHostPort(r.Host, scheme)
@@ -504,6 +509,17 @@ func (s *Server) originAccepted(r *http.Request) bool {
 		return false
 	}
 	return originHost == requestHost && originPort == requestPort && s.hostAccepted(originHost)
+}
+
+func (s *Server) schemeAccepted(scheme, host string) bool {
+	if scheme == s.expectedScheme() {
+		return true
+	}
+	return scheme == "http" && isLoopbackHost(host)
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func (s *Server) expectedScheme() string {

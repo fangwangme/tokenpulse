@@ -170,11 +170,14 @@ When default startup (neither `--no-tailscale` nor `--lan`) lands in
   without restarting its `127.0.0.1` TCP listener: it atomically updates the
   accepted `Host` allowlist, HTTPS/scheme state (including `Secure` session
   cookies), `<data dir>/serve.url`, and runtime `webUrl`, then stops retrying.
-- When a retry finds Tailscale running but resolves to **Tailscale IP** (for
-  example the HTTPS port already proxies to another target or Serve cannot be
-  configured), `serve` keeps its existing `127.0.0.1` listener in **Localhost**
-  mode without overwriting any foreign Serve mapping, logs the warning, and
-  stops retrying.
+- When a retry finds Tailscale running with a foreign Serve mapping already on
+  the HTTPS port (`tailscale-ip`), `serve` keeps its existing `127.0.0.1`
+  listener in **Localhost** mode without overwriting the foreign mapping, logs
+  the warning, and stops retrying. Transient `tailscale serve --bg`
+  configuration failures continue using the remaining retry attempts.
+- Loopback origins (`localhost`, `127.0.0.1`, `::1`) continue to accept `http`
+  after an upgrade to **Tailscale Serve** so existing local browser sessions do
+  not break, while non-loopback hosts still require the active HTTPS scheme.
 - After 5 failed retries, background retries stop permanently and `serve` stays
   in **Localhost** mode.
 

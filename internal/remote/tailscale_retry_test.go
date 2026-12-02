@@ -118,14 +118,11 @@ func httpGetWithHost(port int, host, path string) (*http.Response, error) {
 func TestTailscaleStartupRetryUpgradesInPlace(t *testing.T) {
 	port := reservePort(t)
 	httpsPort := 18444
+	readyFile := filepath.Join(t.TempDir(), "ready")
 
 	script := fmt.Sprintf(`
 if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
-  count=0
-  if [ -f "$STATE_FILE" ]; then count=$(cat "$STATE_FILE"); fi
-  count=$((count + 1))
-  printf '%%s' "$count" > "$STATE_FILE"
-  if [ "$count" -eq 1 ]; then
+  if [ ! -f %s ]; then
     exit 1
   fi
   printf '{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}'
@@ -136,7 +133,7 @@ if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
   exit 0
 fi
 exit 1
-`, httpsPort, port)
+`, strconv.Quote(readyFile), httpsPort, port)
 	writeFakeTailscale(t, script)
 
 	srv, dir, _ := startRetryTestServer(t, port, httpsPort)
@@ -150,8 +147,12 @@ exit 1
 		t.Fatalf("initial tailscale host status = %d, want 403", resp.StatusCode)
 	}
 
+	if err := os.WriteFile(readyFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	wantURL := fmt.Sprintf("https://box.tail.ts.net:%d/", httpsPort)
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		r, err := httpGetWithHost(port, fmt.Sprintf("box.tail.ts.net:%d", httpsPort), "/")
 		if err == nil {
@@ -213,14 +214,11 @@ exit 1
 func TestTailscaleStartupRetryIgnoresNonRunningBackend(t *testing.T) {
 	port := reservePort(t)
 	httpsPort := 18445
+	readyFile := filepath.Join(t.TempDir(), "ready")
 
 	script := fmt.Sprintf(`
 if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
-  count=0
-  if [ -f "$STATE_FILE" ]; then count=$(cat "$STATE_FILE"); fi
-  count=$((count + 1))
-  printf '%%s' "$count" > "$STATE_FILE"
-  if [ "$count" -eq 1 ]; then
+  if [ ! -f %s ]; then
     printf '{"BackendState":"Starting","Self":{"DNSName":"box.tail.ts.net.","TailscaleIPs":["100.64.0.1"]}}'
     exit 0
   fi
@@ -232,7 +230,7 @@ if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
   exit 0
 fi
 exit 1
-`, httpsPort, port)
+`, strconv.Quote(readyFile), httpsPort, port)
 	writeFakeTailscale(t, script)
 
 	srv, _, _ := startRetryTestServer(t, port, httpsPort)
@@ -246,8 +244,12 @@ exit 1
 		t.Fatalf("status while BackendState=Starting was %d, want 403 (local fallback)", resp.StatusCode)
 	}
 
+	if err := os.WriteFile(readyFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	wantURL := fmt.Sprintf("https://box.tail.ts.net:%d/", httpsPort)
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if srv.Runtime.Status().WebURL == wantURL {
 			break

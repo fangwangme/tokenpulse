@@ -79,12 +79,13 @@ func configureServe(ctx context.Context, httpsPort, localPort int) error {
 }
 
 type Access struct {
-	Mode     string
-	URL      string
-	HTTPS    bool
-	BindHost string
-	Hosts    map[string]bool
-	Warning  string
+	Mode          string
+	URL           string
+	HTTPS         bool
+	BindHost      string
+	Hosts         map[string]bool
+	Warning       string
+	serveConflict bool
 }
 
 func buildAccess(ctx context.Context, port, httpsPort int, noTailscale, lan bool) Access {
@@ -121,9 +122,11 @@ func buildAccess(ctx context.Context, port, httpsPort int, noTailscale, lan bool
 			}
 			return Access{Mode: "tailscale-serve", BindHost: "127.0.0.1", URL: url, HTTPS: true, Hosts: hosts}
 		}
-		return tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
+		access := tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
 			"Tailscale Serve already maps HTTPS %d to %s; not overwriting it. "+
 				"Run `tailscale serve --bg --https=%d %d` to use HTTPS.", httpsPort, target, httpsPort, port))
+		access.serveConflict = true
+		return access
 	}
 	if err := configureServe(ctx, httpsPort, port); err != nil {
 		return tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
