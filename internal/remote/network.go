@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -8,25 +9,31 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const tailscaleCommandTimeout = 5 * time.Second
 
 type TailscaleInfo struct {
 	DNSName string
 	IPs     []string
 }
 
-func tailscaleStatus() (TailscaleInfo, bool) {
-	out, err := exec.Command("tailscale", "status", "--json").Output()
+func tailscaleStatus(ctx context.Context) (TailscaleInfo, bool) {
+	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "tailscale", "status", "--json").Output()
 	if err != nil {
 		return TailscaleInfo{}, false
 	}
 	var parsed struct {
-		Self struct {
+		BackendState string `json:"BackendState"`
+		Self         struct {
 			DNSName      string   `json:"DNSName"`
 			TailscaleIPs []string `json:"TailscaleIPs"`
 		} `json:"Self"`
 	}
-	if json.Unmarshal(out, &parsed) != nil || parsed.Self.DNSName == "" {
+	if json.Unmarshal(out, &parsed) != nil || parsed.BackendState != "Running" || parsed.Self.DNSName == "" {
 		return TailscaleInfo{}, false
 	}
 	return TailscaleInfo{
@@ -35,10 +42,10 @@ func tailscaleStatus() (TailscaleInfo, bool) {
 	}, true
 }
 
-// serveTarget reports what the HTTPS port proxies to. found=false means the
-// port is unused.
-func serveTarget(httpsPort int) (target string, found bool) {
-	out, err := exec.Command("tailscale", "serve", "status", "--json").Output()
+func serveTarget(ctx context.Context, httpsPort int) (target string, found bool) {
+	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "tailscale", "serve", "status", "--json").Output()
 	if err != nil {
 		return "", false
 	}
@@ -64,8 +71,10 @@ func serveTarget(httpsPort int) (target string, found bool) {
 	return "", false
 }
 
-func configureServe(httpsPort, localPort int) error {
-	_, err := exec.Command("tailscale", "serve", "--bg", fmt.Sprintf("--https=%d", httpsPort), strconv.Itoa(localPort)).Output()
+func configureServe(ctx context.Context, httpsPort, localPort int) error {
+	cmdCtx, cancel := context.WithTimeout(ctx, tailscaleCommandTimeout)
+	defer cancel()
+	_, err := exec.CommandContext(cmdCtx, "tailscale", "serve", "--bg", fmt.Sprintf("--https=%d", httpsPort), strconv.Itoa(localPort)).Output()
 	return err
 }
 
@@ -78,7 +87,7 @@ type Access struct {
 	Warning  string
 }
 
-func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
+func buildAccess(ctx context.Context, port, httpsPort int, noTailscale, lan bool) Access {
 	hosts := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
 	if lan {
 		access := Access{Mode: "LAN", BindHost: "0.0.0.0", Hosts: hosts}
@@ -96,7 +105,7 @@ func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
 	if noTailscale {
 		return Access{Mode: "local", BindHost: "127.0.0.1", URL: fmt.Sprintf("http://localhost:%d/", port), Hosts: hosts}
 	}
-	info, ok := tailscaleStatus()
+	info, ok := tailscaleStatus(ctx)
 	if !ok {
 		return Access{Mode: "local", BindHost: "127.0.0.1", URL: fmt.Sprintf("http://localhost:%d/", port), Hosts: hosts}
 	}
@@ -104,7 +113,7 @@ func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
 	for _, ip := range info.IPs {
 		hosts[ip] = true
 	}
-	if target, found := serveTarget(httpsPort); found {
+	if target, found := serveTarget(ctx, httpsPort); found {
 		if isLocalServeTarget(target, port) {
 			url := fmt.Sprintf("https://%s:%d/", info.DNSName, httpsPort)
 			if httpsPort == 443 {
@@ -116,7 +125,7 @@ func buildAccess(port, httpsPort int, noTailscale, lan bool) Access {
 			"Tailscale Serve already maps HTTPS %d to %s; not overwriting it. "+
 				"Run `tailscale serve --bg --https=%d %d` to use HTTPS.", httpsPort, target, httpsPort, port))
 	}
-	if err := configureServe(httpsPort, port); err != nil {
+	if err := configureServe(ctx, httpsPort, port); err != nil {
 		return tailscaleIPAccess(info, port, hosts, fmt.Sprintf(
 			"Tailscale Serve could not be configured: %v. Run `tailscale serve --bg --https=%d %d`.", err, httpsPort, port))
 	}
