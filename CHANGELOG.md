@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.6] - 2026-12-04
+
+### Fixed
+- **Phone today with no usage**: an empty usage report now serializes `days` and `models` as empty lists, and the phone normalizes missing lists, so the today view renders `$0.00` / `0` with its empty state instead of staying on loading skeletons.
+
 ## [0.8.5] - 2026-12-02
 
 ### Fixed
