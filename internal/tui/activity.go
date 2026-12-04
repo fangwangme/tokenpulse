@@ -591,7 +591,7 @@ func (m *model) drawActivityDetail(c *canvas, area rect) {
 			{
 				{"Msgs ", fgStyle(theme.dim)},
 				{padLeft(formatIntCommas(totals.Messages), 8), fgStyle(theme.fg)},
-				{"  Sess   ", fgStyle(theme.dim)},
+				{"  Sessions ", fgStyle(theme.dim)},
 				{padLeft(formatIntCommas(totals.Sessions), 8), fgStyle(theme.fg)},
 			},
 		}

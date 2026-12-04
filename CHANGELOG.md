@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Faster reports**: period, day, company and model aggregations read the daily rollup, cached reports are checked before SQLite and returned defensively, and the report cache holds 64 entries.
 - **Keeper safety**: commands run in their own process group and are killed as a group on timeout, model-resolution failures are recorded, failed daily wakeups retry after a cooldown, and `keeper_state.json` writes atomically.
 - **Settings**: phone and CLI settings share one validated patch path, and a running `serve` keeps its last good configuration when `config.toml` fails to parse, reporting `configError`.
+- **TUI Selected Day**: the activity panel prints the full `Sessions` label instead of `Sess`.
 - **CLI**: `--csv daily` emits one row per date and source, `--raw` refreshes the ledger unless `--no-scan`, `--csv` conflicts with `--json`, and `--date` requires `--raw`.
 
 ### Fixed
