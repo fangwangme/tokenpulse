@@ -362,6 +362,7 @@ func (s *Service) Report(params Params) (Report, error) {
 		FirstDay:  first,
 		ScannedAt: scannedAt,
 		Layout:    layoutFor(from, to),
+		Models:    []ModelSummary{},
 	}
 	report.Days, err = daysFor(db, agents, from, to)
 	if err != nil {
