@@ -79,7 +79,8 @@ The TUI and CLI resolve the path with the same rule, so a long
   live events; `r`, settings edits, and Keeper pings send commands
   to the runtime.
 - Settings includes a **Web remote** toggle that starts or stops a detached
-  background `tokenpulse serve --quiet` (or reports when `systemd`/`launchd`
+  background `tokenpulse serve --quiet` through the same shared lifecycle used
+  by `tokenpulse remote start|stop` (or reports when `systemd`/`launchd`
   manages it). If a detached `serve` stops while the TUI is open, the TUI
   automatically falls back to an in-process runtime once `runtime.lock` frees.
 
@@ -352,6 +353,26 @@ server lists as enabled.
   browser. Chinese and English, following the browser language.
 - A web app manifest and icons make it installable; the service worker handles
   push only and caches no API data.
+
+## Manual lifecycle
+
+`tokenpulse remote start | stop | status` manages a detached `serve` without
+calling systemctl or launchctl.
+
+- `start` probes `serve.sock` first. A running server is reported with its
+  `managedBy` value and URL and is not started again. Otherwise it launches
+  `<executable> serve --quiet` detached in a new session and waits for the
+  socket. On timeout it exits with an error carrying the tail of the newest
+  log file under `<data dir>/log/`; it never reports success.
+- `stop` reads `managedBy`: `daemon` sends `/api/shutdown` and waits for the
+  socket and `runtime.lock` to be released; `systemd` and `launchd` are refused
+  with the command that manages them; `standalone` is refused because the TUI
+  owning the runtime must exit; a server that is not running is reported as
+  already stopped.
+- `status` keeps its version and scan-time lines and adds `management:` with
+  `daemon`, `systemd`, `launchd`, `standalone`, or `not running`.
+- The Desktop TUI **Web remote** toggle calls the same detached start and stop
+  functions as the CLI.
 
 ## Service
 

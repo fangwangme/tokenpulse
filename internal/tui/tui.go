@@ -1570,7 +1570,7 @@ func (m *model) toggleWebRemote() tea.Cmd {
 	}
 	return func() tea.Msg {
 		if wasRemote {
-			lock, err := stopDaemonAndAcquire(opts.DataDir)
+			lock, err := remote.StopDaemonAndAcquire(opts.DataDir)
 			if err != nil {
 				return webToggleMsg{client: prevClient, err: err}
 			}
@@ -1582,7 +1582,7 @@ func (m *model) toggleWebRemote() tea.Cmd {
 			return webToggleMsg{client: next, status: status, toast: "Web remote stopped"}
 		}
 		_ = prevClient.Close()
-		local, err := startDetachedServe(opts.DataDir)
+		local, err := remote.StartDetachedServe(opts.DataDir)
 		if err != nil {
 			if lock, lerr := rt.AcquireLock(opts.DataDir); lerr == nil {
 				if fallback, ferr := newInProcess(opts, lock, false, !opts.NoScan); ferr == nil {

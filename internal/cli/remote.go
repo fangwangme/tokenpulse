@@ -55,15 +55,17 @@ func runServe(args []string) error {
 
 func runRemote(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tokenpulse remote reset-token | url | status")
+		return errors.New("usage: tokenpulse remote start | stop | status | url | reset-token")
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
-		fmt.Println(`Usage: tokenpulse remote <reset-token|url|status>
+		fmt.Println(`Usage: tokenpulse remote <start|stop|status|url|reset-token>
 
-  reset-token  Replace the remote token and invalidate every phone session
+  start        Start a detached serve, or report the one already running
+  stop         Stop a detached serve started by tokenpulse
+  status       Show whether serve is running, its management mode and last scan
   url          Print the pairing URL and QR code
-  status       Show whether serve is running and when it last scanned`)
+  reset-token  Replace the remote token and invalidate every phone session`)
 		return nil
 	}
 	dataDir, err := paths.DataDir()
@@ -72,6 +74,38 @@ func runRemote(args []string) error {
 	}
 	state := remote.NewStateStore(dataDir)
 	switch args[0] {
+	case "start":
+		outcome, err := remote.NewServeManager(dataDir).Start()
+		if err != nil {
+			return err
+		}
+		if outcome.AlreadyRunning {
+			fmt.Println("serve already running")
+		} else {
+			fmt.Println("serve started")
+		}
+		management := outcome.ManagedBy
+		if management == "" {
+			management = "unknown"
+		}
+		fmt.Printf("management: %s\n", management)
+		url := outcome.URL
+		if url == "" {
+			url = "unknown"
+		}
+		fmt.Printf("url: %s\n", url)
+		return nil
+	case "stop":
+		outcome, err := remote.NewServeManager(dataDir).Stop()
+		if err != nil {
+			return err
+		}
+		if outcome.AlreadyStopped {
+			fmt.Println("serve is not running")
+		} else {
+			fmt.Println("serve stopped")
+		}
+		return nil
 	case "reset-token":
 		token, err := state.ResetToken()
 		if err != nil {
@@ -97,9 +131,15 @@ func runRemote(args []string) error {
 		client := remote.NewLocalClient(dataDir)
 		if state, err := client.State(); err == nil {
 			fmt.Printf("serve running: %s\n", state.Version)
+			management := "unknown"
+			if status, err := client.Status(); err == nil {
+				management = status.ManagedBy
+			}
+			fmt.Printf("management: %s\n", management)
 			fmt.Printf("scannedAt: %s\n", displayEpoch(state.ScannedAt))
 		} else {
 			fmt.Println("serve not running")
+			fmt.Println("management: not running")
 		}
 		return nil
 	default:

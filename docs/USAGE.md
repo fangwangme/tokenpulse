@@ -26,13 +26,19 @@ runs (`TOKENPULSE_ENV=test`) use `14120` and `18444`.
 
 - `--no-tailscale` binds localhost only.
 - `--lan` binds all interfaces and warns that LAN traffic is not encrypted.
+- `tokenpulse remote start` starts a detached `serve`, or reports the one
+  already running with its management mode and URL.
+- `tokenpulse remote stop` stops a detached `serve`; it refuses a service
+  managed by systemd or launchd and a runtime owned by a standalone TUI.
+- `tokenpulse remote status` also prints the management mode.
 - `tokenpulse remote url` prints the pairing URL and QR code again.
 - `tokenpulse remote reset-token` invalidates all paired phone sessions.
 - `tokenpulse service install` installs a systemd user unit on Linux (or a
   launchd agent on macOS) that runs `serve` and restarts it on failure.
 - One runtime owns refreshing behind `runtime.lock`. You can also toggle
   **Web remote** from the TUI Settings tab to start or stop a background `serve`
-  without leaving the dashboard.
+  without leaving the dashboard; the TUI and `remote start|stop` share the same
+  detached start and stop implementation.
 
 ### Mobile Pages
 

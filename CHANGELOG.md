@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unified auto-refresh**: `display.auto_refresh_secs = 0` now disables `serve` background polling, while an open foreground TUI and a visible phone app request one refresh every five minutes, deduplicated on the server.
 - **Quota history compaction**: aged quota observations, credits and fetch failures roll up into daily summaries and aged Keeper runs into monthly summaries, with daemon logs rotating daily and kept for 14 days.
 - **Incremental scanning**: append-only JSONL sources skip unchanged files and surface per-source scan health in `/api/state`.
+- **Manual remote lifecycle**: `tokenpulse remote start|stop` starts or stops a detached `serve` without systemctl or launchctl; `start` is idempotent, `stop` follows the reported management mode, and `status` shows that mode.
 
 ### Changed
 - **Faster reports**: period, day, company and model aggregations read the daily rollup, cached reports are checked before SQLite and returned defensively, and the report cache holds 64 entries.

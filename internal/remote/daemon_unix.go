@@ -1,6 +1,6 @@
 //go:build unix
 
-package tui
+package remote
 
 import (
 	"os"
@@ -8,14 +8,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fangwangme/tokenpulse/internal/remote"
 	rt "github.com/fangwangme/tokenpulse/internal/runtime"
 )
 
-func startDetachedServe(dataDir string) (*remote.LocalClient, error) {
+func launchDetachedServe(dataDir string) error {
 	executable, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	cmd := exec.Command(executable, "serve", "--quiet")
 	cmd.Stdin = nil
@@ -23,14 +22,24 @@ func startDetachedServe(dataDir string) (*remote.LocalClient, error) {
 	cmd.Stderr = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return err
 	}
-	_ = cmd.Process.Release()
-	return remote.WaitForSocket(dataDir, 5*time.Second)
+	return cmd.Process.Release()
 }
 
-func stopDaemonAndAcquire(dataDir string) (*rt.Lock, error) {
-	local := remote.NewLocalClient(dataDir)
+func StartDetachedServe(dataDir string) (*LocalClient, error) {
+	if err := launchDetachedServe(dataDir); err != nil {
+		return nil, err
+	}
+	client, err := WaitForSocket(dataDir, detachStartTimeout)
+	if err != nil {
+		return nil, startTimeoutError(dataDir, err)
+	}
+	return client, nil
+}
+
+func StopDaemonAndAcquire(dataDir string) (*rt.Lock, error) {
+	local := NewLocalClient(dataDir)
 	if err := local.Shutdown(); err != nil {
 		return nil, err
 	}
@@ -47,4 +56,12 @@ func stopDaemonAndAcquire(dataDir string) (*rt.Lock, error) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+func stopDetachedServe(dataDir string) error {
+	lock, err := StopDaemonAndAcquire(dataDir)
+	if err != nil {
+		return err
+	}
+	return lock.Release()
 }

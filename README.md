@@ -97,7 +97,12 @@ tailnet, then add it to your home screen.
 Other common commands:
 
 ```bash
-# Run as a background service (systemd on Linux, launchd on macOS)
+# Start or stop a detached serve without systemd/launchd
+tokenpulse remote start
+tokenpulse remote status
+tokenpulse remote stop
+
+# Run as a login service (systemd on Linux, launchd on macOS)
 tokenpulse service install
 
 # Open the terminal dashboard
