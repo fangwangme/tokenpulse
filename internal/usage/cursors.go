@@ -22,10 +22,6 @@ type SetFileCursorStore interface {
 	SetFileCursorStore(store FileCursorStore)
 }
 
-type FileCursorCommitter interface {
-	TakeFileCursors() []FileCursor
-}
-
 type cursorBuffer struct {
 	store   FileCursorStore
 	pending []FileCursor
@@ -39,22 +35,36 @@ func (b *cursorBuffer) stageCursors(cursors []FileCursor) {
 	b.pending = append(b.pending, cursors...)
 }
 
-func (b *cursorBuffer) TakeFileCursors() []FileCursor {
+func (b *cursorBuffer) takeFileCursors() []FileCursor {
 	out := b.pending
 	b.pending = nil
 	return out
 }
 
 func CommitParserCursors(parser Parser, store FileCursorStore) {
-	committer, ok := parser.(FileCursorCommitter)
-	if !ok {
+	committer, ok := parser.(interface{ takeFileCursors() []FileCursor })
+	if !ok || store == nil {
 		return
 	}
-	SaveParsedFileCursors(store, committer.TakeFileCursors())
+	cursors := committer.takeFileCursors()
+	if len(cursors) > 0 {
+		_ = store.SaveFileCursors(cursors)
+	}
+}
+
+func fileCursorFor(path, parserVersion string) (FileCursor, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return FileCursor{}, false
+	}
+	return FileCursor{
+		Path: path, MtimeNs: info.ModTime().UnixNano(), Size: info.Size(),
+		ByteOffset: info.Size(), ParserVersion: parserVersion,
+	}, true
 }
 
 // FilterChangedFiles drops files whose size and mtime still match the stored
-// cursor and returns cursors to persist after the kept files are parsed.
+// cursor and returns cursors to persist after the kept files are ingested.
 func FilterChangedFiles(store FileCursorStore, parserVersion string, files []string) ([]string, []FileCursor) {
 	if store == nil || len(files) == 0 {
 		return files, nil
@@ -66,13 +76,9 @@ func FilterChangedFiles(store FileCursorStore, parserVersion string, files []str
 	kept := make([]string, 0, len(files))
 	cursors := make([]FileCursor, 0, len(files))
 	for _, path := range files {
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
+		cursor, ok := fileCursorFor(path, parserVersion)
+		if !ok {
 			continue
-		}
-		cursor := FileCursor{
-			Path: path, MtimeNs: info.ModTime().UnixNano(), Size: info.Size(),
-			ByteOffset: info.Size(), ParserVersion: parserVersion,
 		}
 		if previous, ok := stored[path]; ok && previous.MtimeNs == cursor.MtimeNs &&
 			previous.Size == cursor.Size && previous.ParserVersion == parserVersion {
@@ -89,21 +95,9 @@ func FilterChangedFiles(store FileCursorStore, parserVersion string, files []str
 func FileCursorsFor(files []string, parserVersion string) []FileCursor {
 	cursors := make([]FileCursor, 0, len(files))
 	for _, path := range files {
-		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
-			continue
+		if cursor, ok := fileCursorFor(path, parserVersion); ok {
+			cursors = append(cursors, cursor)
 		}
-		cursors = append(cursors, FileCursor{
-			Path: path, MtimeNs: info.ModTime().UnixNano(), Size: info.Size(),
-			ByteOffset: info.Size(), ParserVersion: parserVersion,
-		})
 	}
 	return cursors
-}
-
-// SaveParsedFileCursors records the kept files after a successful parse.
-func SaveParsedFileCursors(store FileCursorStore, cursors []FileCursor) {
-	if store != nil && len(cursors) > 0 {
-		_ = store.SaveFileCursors(cursors)
-	}
 }

@@ -304,14 +304,16 @@ func (s *SocketClient) KeeperRecords(limit int) ([]keeper.ExecutionRecord, error
 }
 
 func (s *SocketClient) Refresh(usage, quota bool) (rt.RefreshResult, error) {
-	var res rt.RefreshResult
-	err := s.Local.Post("/api/refresh", map[string]bool{"usage": usage, "quota": quota}, &res)
-	return res, err
+	return s.refresh(usage, quota, false)
 }
 
 func (s *SocketClient) AutoRefresh(usage, quota bool) (rt.RefreshResult, error) {
+	return s.refresh(usage, quota, true)
+}
+
+func (s *SocketClient) refresh(usage, quota, auto bool) (rt.RefreshResult, error) {
 	var res rt.RefreshResult
-	err := s.Local.Post("/api/refresh", map[string]bool{"usage": usage, "quota": quota, "auto": true}, &res)
+	err := s.Local.Post("/api/refresh", map[string]bool{"usage": usage, "quota": quota, "auto": auto}, &res)
 	return res, err
 }
 

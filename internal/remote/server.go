@@ -785,11 +785,11 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if body.Quota != nil {
 		quotaWanted = *body.Quota
 	}
+	refresh := s.Runtime.RequestRefresh
 	if body.Auto != nil && *body.Auto {
-		writeJSON(w, s.Runtime.RequestAutoRefresh(usage, quotaWanted))
-		return
+		refresh = s.Runtime.RequestAutoRefresh
 	}
-	writeJSON(w, s.Runtime.RequestRefresh(usage, quotaWanted))
+	writeJSON(w, refresh(usage, quotaWanted))
 }
 
 func (s *Server) handleReprice(w http.ResponseWriter, r *http.Request) {

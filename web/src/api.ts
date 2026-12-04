@@ -202,7 +202,7 @@ interface RefreshResult {
   retryAfter: number;
 }
 
-async function manualRefresh(flags: { usage: boolean; quota: boolean }, auto = false): Promise<RefreshResult> {
+async function requestRefresh(flags: { usage: boolean; quota: boolean }, auto = false): Promise<RefreshResult> {
   const result = await api<RefreshResult>("/api/refresh", {
     method: "POST",
     body: JSON.stringify({ ...flags, auto }),
@@ -214,7 +214,7 @@ async function manualRefresh(flags: { usage: boolean; quota: boolean }, auto = f
 }
 
 export async function refreshUsage(auto = false): Promise<void> {
-  await manualRefresh({ usage: true, quota: false }, auto);
+  await requestRefresh({ usage: true, quota: false }, auto);
 }
 
 export async function request(message: {
@@ -312,7 +312,7 @@ let quotaLoads = 0;
 
 async function performQuotaLoad(refresh: boolean): Promise<void> {
   if (refresh) {
-    const res = await manualRefresh({ usage: false, quota: true });
+    const res = await requestRefresh({ usage: false, quota: true });
     if (res.throttled && !res.accepted && state.quotaSnapshots.length > 0) {
       return;
     }

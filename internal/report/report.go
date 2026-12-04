@@ -280,14 +280,6 @@ func (s *Service) ScannedAtValue() (int64, error) {
 	return ms, nil
 }
 
-func (s *Service) scannedAt() int64 {
-	db, err := s.open()
-	if err != nil {
-		return 0
-	}
-	return s.scannedAtFrom(db)
-}
-
 // SetScannedAt records a completed scan.
 func (s *Service) SetScannedAt(ms int64) error {
 	db, err := sql.Open("sqlite", "file:"+s.DBPath+"?_pragma=busy_timeout(5000)")
