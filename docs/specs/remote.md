@@ -16,26 +16,41 @@ Keeper. The TUI stays a full client of the same data.
   Unix socket.
 - **Refresh ownership.** The runtime host is the sole writer that scans usage,
   fetches quota, schedules Keeper pings, and fires quota-recovery alerts.
-  `serve` refreshes immediately on start, then every `display.auto_refresh_secs`
-  (falling back to 900 seconds when set to 0). On start it warms its usage and
-  quota caches from disk so clients see cached data immediately. Scans and
-  fetches never run on HTTP request paths; `/api/usage*` and `/api/quota` read
-  only the cache.
+  `display.auto_refresh_secs` controls background auto-refresh on `serve` (and
+  on a standalone in-process TUI): when `> 0`, `serve` refreshes immediately on
+  start and then every `display.auto_refresh_secs`, while attached clients
+  (TUI and phone) follow its live push events with no separate client polling
+  timer. When set to `0`, `serve` disables its background periodic loop after
+  initial warm/startup; open foreground clients (TUI, and mobile web only while
+  `document.visibilityState === "visible"`) request a refresh every 5 minutes,
+  deduplicated on the server by the last refresh timestamp so multiple open
+  clients trigger at most one scan/fetch per 5-minute window. On start `serve`
+  opens the local Unix socket and warms its usage and quota caches from disk
+  immediately without blocking on Tailscale CLI probes. Scans and fetches never
+  run on HTTP read paths; `/api/usage*` and `/api/quota` read only the cache.
 - **Requested refresh** (`POST /api/refresh` or TUI `r`) runs the requested
   work and waits for it so the next read sees fresh data without resetting the
   periodic timer. Each target (`usage`, `quota`) has a 60-second cooldown: a
   second request inside that window returns `200` with `accepted:false`,
-  `throttled:true`, and the cached timestamps.
-- **Config.** Settings and Keeper writes from the phone and TUI are serialized
-  through the runtime and saved atomically to `config.toml`. The runtime also
-  re-reads `config.toml` before each scheduled refresh, so manual or CLI edits
-  take effect on the next cycle.
+  `throttled:true`, and the cached timestamps. A quota refresh request when
+  `display.refresh_quota` is `false` does not consume the quota cooldown.
+- **Config.** Settings and Keeper writes from the phone, TUI, and CLI (when
+  attached over `serve.sock`) share one validated patch path, are serialized
+  through the runtime, and are saved atomically to `config.toml`. The runtime
+  caches parsed `config.toml` and `remote.json` by file mtime; if a hot-reload
+  sees a malformed `config.toml`, it keeps the last valid configuration and
+  surfaces `configError` in `/api/state` instead of falling back to defaults.
 - **Updates.** After every refresh, settings write, Keeper run, or reprice,
-  the runtime publishes an event to connected WebSocket and local clients and
-  clears the report cache (`usage-report.md` "Caching"). Quota recovery emits
-  its own event so the TUI can display a toast.
-- Logging writes to the daily rotating log file, never stdout after the startup
-  banner (`--quiet` suppresses the banner for background launches).
+  the runtime publishes an event to connected WebSocket and local clients via
+  non-blocking per-client queues (so one stalled client never blocks others)
+  and clears the report cache (`usage-report.md` "Caching"). Quota recovery
+  emits its own event so the TUI can display a toast.
+- **Lifecycle & logging.** `serve` handles `SIGINT` and `SIGTERM` by shutting
+  down the HTTP/Unix listeners, stopping the runtime cleanly, removing
+  `serve.sock`, and releasing `runtime.lock`. Logging writes to a daily
+  rotating log file (`tokenpulse-YYYY-MM-DD.log`, rolling over at midnight and
+  pruning log files older than 14 days), never stdout after the startup banner
+  (`--quiet` suppresses the banner for background launches).
 
 ## Local control
 
@@ -77,16 +92,16 @@ conflicting in-flight action, 429 rate limited.
 | Method | Path | Answer |
 | :--- | :--- | :--- |
 | POST | `/api/pair` | body `{ token }`: exchanges the remote token for a session cookie (Authentication); the only unauthenticated API call |
-| GET | `/api/state` | `version`, `scannedAt`, quota `fetchedAt`, `pricesAvailable`, enabled `agents`, `settings` (the phone-editable values), `keeperEngine` (boolean: the Keeper master switch) |
+| GET | `/api/state` | `version`, `scannedAt`, quota `fetchedAt`, `pricesAvailable`, enabled `agents`, `settings` (the phone-editable values), `keeperEngine` (boolean: the Keeper master switch), optional `configError` (when `config.toml` on disk fails to parse) and per-source `scanErrors` |
 | GET | `/api/status` | `running`, `scannedAt`, `fetchedAt`, `managedBy`, `webUrl`, `webError`; answers immediately without waiting for a scan |
 | GET | `/api/usage?preset=&from=&to=&agents=` | the report of `usage-report.md` |
 | GET | `/api/usage/day?date=&agents=` | the day detail |
-| GET | `/api/usage/model?model=&from=&to=&agents=` | the model detail |
-| GET | `/api/quota` | `{ providers: [{ provider, enabled, snapshot, error: { message, at } \| null }], fetchedAt }`, ordered and shaped per `quota.md`; always the cache, never a provider call |
+| GET | `/api/usage/model?model=&from=&to=&agents=` | the model detail (date span bounded per `usage-report.md`) |
+| GET | `/api/quota` | `{ providers: [{ provider, enabled, snapshot, error: { message, at } \| null }], fetchedAt }`, ordered and shaped per `quota.md` with `account` stripped according to `display.account_display`; always the cache, never a provider call |
 | POST | `/api/refresh` | body `{ usage?: bool, quota?: bool }` (both default true); waits for the work and answers `{ accepted, throttled, retryAfter, scannedAt, fetchedAt }`; inside the 60-second cooldown it answers `200` with `accepted:false` and leaves the cache untouched |
 | GET | `/api/settings` | the phone-editable settings with their allowed values |
 | PATCH | `/api/settings` | partial update of phone-editable settings; answers the new settings |
-| GET | `/api/keeper` | per agent: engine state, daily wakeup and weekly toggles and time, weekly targets with last-fired time, and the newest executions (time, agent, trigger, status, model, reply excerpt) |
+| GET | `/api/keeper?limit=` | per agent: engine state, daily wakeup and weekly toggles and time, weekly targets with last-fired time, and the newest executions (newest-first, default 20, bounded optional `limit`; time, agent, trigger, status, model, reply excerpt) |
 | POST | `/api/keeper/ping` | body `{ agent, group? }`: the same manual ping as `p` on the Keeper tab; 400 for an agent the Keeper does not drive, a `group` on an agent other than Antigravity, or a group that is not one of its current quota groups; 409 while that key's ping is in flight |
 | GET | `/api/push/key` | the VAPID public key |
 | POST / DELETE | `/api/push/subscription` | store or remove this browser's push subscription |
@@ -94,8 +109,10 @@ conflicting in-flight action, 429 rate limited.
 
 - `agents` is comma-separated; omitted means every enabled source. Dates are
   `YYYY-MM-DD`; anything else is 400.
-- The API names Antigravity `agy`, on input and output; every other agent keeps
-  its TokenPulse name. Inside the program the name stays `antigravity`.
+- The API names Antigravity `agy` on usage, quota, and keeper endpoints;
+  `display.quota_provider_order` uses canonical quota provider IDs
+  (`antigravity`, matching `config.toml`), and inside the program the name
+  stays `antigravity`.
 - Every other path serves the web app; unknown app routes answer its
   `index.html`.
 
@@ -106,7 +123,7 @@ The phone may change exactly these keys, each checked against its own rule:
 | Key | Accepted values |
 | :--- | :--- |
 | `display.quota_display_mode` | `used`, `remaining` |
-| `display.auto_refresh_secs` | 60, 120, 300, 600, 900 |
+| `display.auto_refresh_secs` | 0, 60, 120, 300, 600, 900 |
 | `display.account_display` | the values `config set account_display` accepts |
 | `display.refresh_quota`, `display.scan_antigravity`, `display.show_empty_providers` | boolean |
 | `display.notification_level` | the values `config set notification_level` accepts |
@@ -162,9 +179,11 @@ Startup resolves one access mode, in this order:
    phone cannot reach it.
 
 When default startup (neither `--no-tailscale` nor `--lan`) lands in
-**Localhost** because Tailscale is not yet ready, `serve` still listens on
-`127.0.0.1` immediately and retries Tailscale detection in the background up to
-5 times at `2s`, `5s`, `15s`, `30s`, and `60s` (stopping early on shutdown):
+**Localhost** because Tailscale is not yet ready (or encounters a transient
+`tailscale serve --bg` failure without a foreign Serve conflict), `serve` still
+listens on `127.0.0.1` immediately and retries Tailscale detection in the
+background up to 5 times at `2s`, `5s`, `15s`, `30s`, and `60s` (stopping early
+on shutdown):
 
 - When a retry resolves to **Tailscale Serve**, `serve` upgrades in place
   without restarting its `127.0.0.1` TCP listener: it atomically updates the
@@ -203,7 +222,10 @@ and a QR code of it, the access mode, and any recovery command.
   it from the address bar (`history.replaceState`), and sends it once to
   `POST /api/pair`.
 - `/api/pair` is POST-only, compares in constant time and is limited to 10
-  attempts per minute per remote IP (never globally). A match creates a random
+  attempts per minute per client IP (never globally; when the peer address is
+  loopback behind Tailscale Serve, the client key uses the proxy-forwarded
+  client address/identity header rather than collapsing every device onto
+  `127.0.0.1`, and stale IP entries are evicted). A match creates a random
   session token, stores only its SHA-256 hash, and answers with a cookie holding
   the session token (`HttpOnly`, `SameSite=Strict`, `Path=/`, 400-day
   lifetime, `Secure` whenever the access mode is HTTPS — Tailscale Serve —

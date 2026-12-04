@@ -17,10 +17,12 @@ price.
   OpenRouter, Vercel and Cloudflare prices are read from their `models.dev`
   provider entries; there is no separate OpenRouter fetch.
 - Both are fetched in parallel with a 30-second timeout each and cached on disk
-  as `pricing-cache.json` in the data directory, carrying a `schemaVersion`,
-  for 24 hours. A long-running process re-checks the age
-  before each scan and re-fetches once stale. `--refresh-pricing` forces a
-  fetch.
+  as `pricing-cache.json` (written atomically via temp file and rename) in the
+  data directory, carrying a `schemaVersion`, for 24 hours. A long-running
+  process re-checks the age before each scan and re-fetches once stale without
+  holding the catalog mutex across the network request, so concurrent API
+  reads (`Available()`) are never blocked by a refresh. `--refresh-pricing`
+  forces a fetch.
 - A failed `models.dev` fetch changes nothing: the previously loaded catalog
   stays selected, no price period is synced, and the disk cache is not
   overwritten. A LiteLLM failure alone keeps the `models.dev` result, and the
@@ -57,7 +59,7 @@ price.
 Each model is priced from the first stage that has an exact entry:
 
 1. **Official, global** — the owner's own provider: Claude → `anthropic`;
-   GPT/Codex → `openai`; Gemini → `google`, then `google-vertex`; DeepSeek →
+   GPT/Codex/ChatGPT/o1/o3/o4 → `openai`; Gemini → `google`, then `google-vertex`; DeepSeek →
    `deepseek`; GLM → `zai`; MiniMax → `minimax`; Kimi → `moonshotai`; Muse →
    `meta`; Nemotron → `nvidia`; Inkling → `thinkingmachines`. The owner comes
    from the model id; a provider hosting another company's model (NVIDIA
@@ -81,9 +83,10 @@ Each model is priced from the first stage that has an exact entry:
   `fallback-openrouter`, `fallback-vercel`, `fallback-cloudflare`) and a
   `source` (the provider key, or a LiteLLM entry's `litellm_provider`). Both are
   metadata and never affect selection.
-- Cache reads use the cache-read price, else 0.1 × the input price; cache
-  writes use the cache-write price, else the input price. A published `0` is a
-  real price. Only the base context tier is priced. Reasoning tokens are priced
+- Cache reads use the published cache-read price when present (including an
+  explicit `0`), else 0.1 × the input price; cache writes use the published
+  cache-write price when present (including an explicit `0`), else the input
+  price. Only the base context tier is priced. Reasoning tokens are priced
   at the output price.
 
 ## Price periods
@@ -104,10 +107,16 @@ write periods; looking up a price never writes one.
 - Every period change recomputes `cost_usd` and `unpriced` of the messages it
   covers from the period's start, including messages ingested today. Earlier
   days keep their historical period.
-- After each catalog load that changes entries, periods and releases are synced
-  before the scan prices new messages; then every `unpriced = 1` message of
-  every source is looked up by `(canonical model, date)` and, when a period
-  covers it, backfilled with that cost and `unpriced = 0`.
+- After each catalog load that changes entries (or when `model_price_periods`
+  is empty), periods and releases are synced before the scan prices new
+  messages; the dirty flag is cleared only after `SyncPeriods` commits. Only
+  when that sync runs (initial sync or catalog change) is every `unpriced = 1`
+  message of every source looked up by `(canonical model, date)` and, when a
+  period covers it, backfilled with that cost and `unpriced = 0`.
+- When an existing message is re-ingested with unchanged token counts, a stored
+  cost above `0` stays byte for byte until `reprice --apply`. When its token
+  counts change (e.g. a streaming transcript gains output tokens), its cost is
+  recomputed from the period covering its date.
 - A model priced again after a closed gap opens a new period from today;
   messages dated inside the gap stay unpriced until `reprice --apply`.
 - No sync runs from an unavailable or empty catalog, so an offline start can

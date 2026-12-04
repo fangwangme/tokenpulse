@@ -1,0 +1,107 @@
+package keeper
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/fangwangme/tokenpulse/internal/config"
+)
+
+func TestAcceptanceUnresolvedModelRecordedInHistory(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	cfg := config.Default().Keeper
+	cfg.Enabled = true
+	agentCfg := cfg.Agents["claude"]
+	agentCfg.Command = `false --model {model} "{prompt}"`
+	cfg.Agents["claude"] = agentCfg
+	engine := NewEngine(cfg, filepath.Join(dir, "keeper_state.json"))
+	engine.DataDir = dir
+	engine.History = NewHistory(filepath.Join(dir, "tokenpulse.db"))
+
+	record := engine.Execute(Request{
+		Agent:   "claude",
+		Key:     "claude",
+		Trigger: TriggerManual,
+		Config:  agentCfg,
+	})
+	if record.Success || record.Model != "unresolved" {
+		t.Fatalf("unexpected record: %+v", record)
+	}
+
+	recent := engine.History.Recent(10)
+	if len(recent) == 0 {
+		t.Fatal("model-resolution failure was not recorded in keeper_executions history")
+	}
+	if recent[len(recent)-1].Model != "unresolved" || recent[len(recent)-1].Success {
+		t.Fatalf("recorded entry = %+v, want unresolved failure", recent[len(recent)-1])
+	}
+}
+
+func TestAcceptanceTimeoutKillsChildProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	command := "sleep 30 & echo $! > " + pidFile + "; wait"
+
+	ok, _, _ := runCommand(command, 250*time.Millisecond)
+	if ok {
+		t.Fatal("expected command to time out")
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("child pid file not written: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid child pid %q: %v", string(raw), err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("orphan child process %d survived Keeper command timeout", pid)
+}
+
+func TestAcceptanceDailyFailureAllowsRetry(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default().Keeper
+	cfg.Enabled = true
+	for name, agent := range cfg.Agents {
+		agent.SessionKeeperEnabled = name == "claude"
+		agent.WeeklyKeeperEnabled = false
+		agent.DailyWakeupTime = "10:30"
+		cfg.Agents[name] = agent
+	}
+	engine := NewEngine(cfg, filepath.Join(dir, "keeper_state.json"))
+
+	firstTime := time.Date(2026, 11, 25, 10, 35, 0, 0, time.Local)
+	reqs := engine.CheckScheduled(nil, firstTime)
+	if len(reqs) != 1 || reqs[0].Agent != "claude" || reqs[0].Trigger != TriggerDaily {
+		t.Fatalf("initial daily requests = %+v, want 1 claude daily request", reqs)
+	}
+
+	engine.Finish(reqs[0], ExecutionRecord{
+		Agent:     "claude",
+		Trigger:   TriggerDaily,
+		Timestamp: firstTime,
+		Success:   false,
+	})
+
+	laterTime := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)
+	retryReqs := engine.CheckScheduled(nil, laterTime)
+	if len(retryReqs) != 1 || retryReqs[0].Agent != "claude" || retryReqs[0].Trigger != TriggerDaily {
+		t.Fatalf("retry daily requests after failure = %+v, want 1 claude daily retry", retryReqs)
+	}
+}

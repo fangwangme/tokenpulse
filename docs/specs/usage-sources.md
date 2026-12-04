@@ -9,9 +9,20 @@ replaces them with a fresh parse.
 - A source with nothing stored is scanned in full.
 - Otherwise a scan starts one day before the previous scan's start, recorded in
   `source_refresh_state`. With no recorded start it starts two days before the
-  newest stored message.
+  newest stored message. An explicit `--since` earlier than that anchor is
+  honored as requested and never clamped forward.
+- Append-only JSONL sources (Claude, Codex, Copilot, Gemini JSONL, Pi) track
+  per-file cursors `(path, mtime_ns, size, byte_offset, parser_version)` so
+  unchanged files skip in O(1) stat and pure appends resume from `byte_offset`,
+  falling back to a full re-read on truncation, replacement, or parser version
+  change.
 - A narrow run (`--since`, `--refresh-days`, `--rebuild-all`, or a stale parser)
-  does not advance that anchor.
+  does not advance `source_refresh_state`.
+- Each scan records per-source health (`lastAttemptAt`, `lastSuccessAt`,
+  `error`). Parser errors are never silently swallowed: when all requested
+  sources fail, the scan returns an error and does not advance `scanned_at`.
+  When a subset fails, successful sources commit and failed sources surface
+  their errors.
 - Files are discovered by extension and filtered by arrival date, the later of
   modification and inode change time, so a restored file with an old mtime is
   still read.
@@ -127,7 +138,7 @@ A forked session drops rows up to its fork boundary (`through` = that message's
 seq, `before` = the highest seq below it); an unresolvable boundary keeps all
 rows. 2.x compaction rows without a model use the session's model.
 
-## Antigravity (`antigravity-v7`)
+## Antigravity (`antigravity-v9`)
 
 Cache: `antigravity-cache/cache.db` in the data directory, with `sessions`
 (`session_id`, `client`, metadata, `synced_at`) and `session_usage`

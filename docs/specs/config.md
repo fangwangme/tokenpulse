@@ -4,9 +4,13 @@
 `~/.local/share/tokenpulse/config.toml`; `TOKENPULSE_CONFIG_PATH` overrides the
 file alone). The current schema version is 6. A missing file is written with
 the defaults. An older version is upgraded in place. Missing Keeper agents and
-empty Keeper commands are filled from the defaults. A file that does not parse
-is never overwritten: `config set`, `enable`, `disable`, the Keeper toggles and
-`save` all fail and leave it byte-identical.
+empty Keeper commands are filled from the defaults in memory without rewriting
+the file on read (only schema upgrades or explicit writes save to disk). A file
+that does not parse is never overwritten and never silently replaced with
+`Default()`: CLI commands and `serve` startup fail loudly with an error; a
+running `serve` retains its last valid configuration and reports `configError`
+in `/api/state`. `config set`, `enable`, `disable`, and `save` all fail and
+leave a malformed file byte-identical.
 
 ## Keys and defaults
 
@@ -14,12 +18,11 @@ is never overwritten: `config set`, `enable`, `disable`, the Keeper toggles and
 | :--- | :--- | :--- |
 | `version` | 6 | integer |
 | `providers.<id>.enabled` | true for claude, codex, opencode, antigravity | boolean |
-| `providers.<id>.path` | absent | path (quota config only) |
 | `display.show_empty_providers` | false | boolean |
 | `display.theme` | `auto` | `auto`, `dark`, `light` |
 | `display.quota_display_mode` | `remaining` | `used`, `remaining` |
 | `display.quota_provider_order` | `claude`, `codex`, `opencode`, `antigravity` | quota provider IDs, each once |
-| `display.auto_refresh_secs` | 900 | 0, 60, 120, 300, 600, 900 (0 falls back to 900) |
+| `display.auto_refresh_secs` | 900 | 0, 60, 120, 300, 600, 900 (`0` disables server background refresh; open foreground clients refresh every 5 minutes) |
 | `display.account_display` | `full` | `none`, `plan`, `full` |
 | `display.scan_antigravity` | true | boolean |
 | `display.refresh_quota` | false | boolean |
@@ -44,7 +47,8 @@ antigravity agy --model {model} --prompt "{prompt}"
 
 `providers` is the quota map. An entry without a quota fetcher (a legacy
 `copilot`, a hand-written `gemini`) is ignored, not removed. Usage sources are
-not configured here.
+not configured here — usage scans all local sources and filters on read, while
+`providers.<id>.enabled` controls remote quota fetches only.
 
 ## CLI values
 

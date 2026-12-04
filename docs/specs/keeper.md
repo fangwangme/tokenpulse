@@ -7,8 +7,22 @@ resets, and a manual ping (`p` on the Keeper tab). Every ping spends real
 quota, so the master switch `keeper_engine` defaults to off.
 
 Model resolution is fail-fast: a model that cannot be resolved fails the
-ping, and is recorded as a failed execution. There is no hardcoded fallback
-model, because a stale default would silently ping a retired model.
+ping, and is recorded as a failed execution in `keeper_executions`. There is no
+hardcoded fallback model, because a stale default would silently ping a retired
+model.
+
+## Execution safety & daily retries
+
+- Command templates quote `{model}` and `{prompt}` safely before shell
+  execution so special characters in model ids or prompts cannot be interpreted
+  by the shell.
+- Each Keeper command runs in its own process group (`Setpgid`), and a timeout
+  signals and kills the entire process group so no child agent CLI survives to
+  spend quota.
+- `keeper_state.json` is written atomically via temp file, `fsync`, and rename.
+- Daily wakeups track failure and retry after a cooldown rather than
+  suppressing the agent for the entire day when a transient failure (such as
+  offline wake) occurs.
 
 ## Weekly targets
 

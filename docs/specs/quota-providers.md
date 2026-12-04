@@ -129,4 +129,22 @@ and `period_duration_ms`. The schema version is 2; `model_family` is added to an
 older table.
 
 Reads that are not a refresh use the unexpired cache and never call a provider.
-A failed fetch keeps the previous snapshot next to the new error.
+A failed fetch keeps the previous snapshot next to the new error, does not
+evaluate recovery transitions against stale fallback snapshots, and does not
+advance `fetchedAt` when every provider failed. Startup `WarmCache` restores
+exhausted window state from cached snapshots so recoveries across restarts are
+not missed.
+
+### History compaction
+
+To keep `tokenpulse.db` bounded while preserving long-term trend data, a
+periodic background compaction runs at most once per day:
+
+- `quota_observations` older than 30 days are aggregated by local date,
+  `provider`, `window_label`, and `model_family` into `quota_daily_summary`
+  (`sample_count`, `avg_used_percent`, `max_used_percent`,
+  `exhausted_samples`), and the compacted raw rows are deleted.
+- `quota_credit_observations` and `quota_fetch_failures` older than 30 days are
+  rolled up into daily summary counts (`max_used`, `failure_count`) and pruned.
+- `keeper_executions` older than 90 days are rolled up into monthly per-agent
+  summary counts (`total_runs`, `success_runs`, `failed_runs`) and pruned.

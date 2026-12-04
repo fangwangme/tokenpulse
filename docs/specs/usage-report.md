@@ -142,8 +142,9 @@ meaning.
 `model(model, from, to, agents)` answers `{ model, company, totals, lastUsed,
 agents: [{ agent, ...UsageTotals }], perDay: [{ date, tokens, cost }] }`.
 `perDay` has one entry for every date of the range, zero-filled where the model
-has no usage. In a period the surfaces draw `perDay` as small bars scaled by the
-page's metric.
+has no usage. To prevent unbounded memory allocation on invalid ranges, date
+spans exceeding 5 years (1826 days inclusive) are rejected with an error. In a
+period the surfaces draw `perDay` as small bars scaled by the page's metric.
 
 ## JSON
 
@@ -152,8 +153,16 @@ epoch; `untilMinutes` is omitted when absent. Agent names are TokenPulse's
 (`claude`, `codex`, `copilot`, `gemini`, `opencode`, `pi`, `antigravity`)
 inside the program; the HTTP API maps them for the phone app (`remote.md`).
 
-## Caching
+## Caching & Read Path
 
-A long-running process may cache reports keyed by `scannedAt` and every request
-parameter (for `today`, also the current minute), holding at most 64 entries.
-Every completed scan, reprice or rebuild clears the cache.
+- Period, day, company, and model aggregations read rollup-first from
+  `daily_model_usage` (with exact distinct session counts via covering index or
+  daily session rollup), avoiding full scans of `usage_messages` when
+  `untilMinutes` is absent.
+- A long-running process caches reports in an LRU cache holding at most 64
+  entries, keyed by `scannedAt` and every request parameter (for `today`, also
+  the current minute). The cache lookup checks memory-cached `scannedAt` and
+  `firstDay` before opening SQLite, and returns cloned slices so callers (such
+  as HTTP `agy` mapping) never mutate or race on cached entries. Every
+  completed scan, reprice or rebuild clears the cache and invalidates the
+  in-memory `firstDay` / `scannedAt` values.

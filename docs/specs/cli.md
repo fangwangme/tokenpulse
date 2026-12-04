@@ -13,13 +13,13 @@ under `TOKENPULSE_ENV=test`).
 | `--refresh-days <A:B>` | Reparse one date range; `B` must not precede `A` |
 | `--refresh-pricing` | Fetch the price catalog now |
 | `--rebuild-all` | Reparse every source from scratch |
-| `--csv daily\|models` | CSV instead of text or the dashboard; conflicts with `--json` |
+| `--csv daily\|models` | CSV instead of text or the dashboard; rejects unknown formats and conflicts with `--json` |
 | `--json` | JSON instead of text or the dashboard |
 | `--no-scan` | Read the cached ledger; never start a scan |
 | `--no-tui` | Plain text even on a terminal |
 | `--log` | Write usage timing to `log/usage-YYYY-MM-DD.log`; also turns on debug mode |
 | `--debug` | Debug mode (same as `TOKENPULSE_DEBUG=1`): per-parser parse/ingest timings to the rotating log in the TUI, to stderr for report output |
-| `--raw`, `--date <YYYY-MM-DD>` | Raw model usage for a date (default today); `--date` requires `--raw` |
+| `--raw`, `--date <YYYY-MM-DD>` | Raw model usage for a date (default today); refreshes the ledger first unless `--no-scan` is set; `--date` requires `--raw` |
 | `-h`, `--help`, `-V`, `--version` | Help and version |
 
 A run reads the ledger first. If another runtime (`serve` or an in-process TUI)
@@ -86,7 +86,7 @@ With no data, `--json` prints an empty summary.
 
 ## CSV
 
-- `daily`: `date,source,total_tokens,cost_usd,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,messages,sessions`
+- `daily`: `date,source,total_tokens,cost_usd,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,messages,sessions` — one row per `(date, source)` aggregated across models with distinct sessions (never duplicated per model).
 - `models`: `model,provider,source,tokens,cost_usd,messages,sessions,percent`
 
 Six decimals for costs.

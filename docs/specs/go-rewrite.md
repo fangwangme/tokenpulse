@@ -108,9 +108,10 @@ forks; Antigravity CLI databases, Language Server cache and alias learning).
 - One statically linked binary per platform, built without cgo: darwin x64 and
   arm64, linux x64 and arm64 (glibc not required). The npm packages and
   launcher keep their names and download the same archive names.
-- Formatting is `gofmt`; `go vet` and `go test ./...` are the checks. CI builds
-  the web app, then the binary, and runs the checks on macOS (the only place
-  macOS-specific code is compiled before a release) and on Linux.
+- Formatting is `gofmt`; `go vet` and `go test -race ./...` are the checks. PR
+  CI builds the web app, then the binary, and runs checks on Linux
+  (`ubuntu-latest`), while the release workflow builds and packages both macOS
+  (x64/arm64) and Linux (x64/arm64) targets.
 - A plain `go build` needs no Node: the embedded web directory always holds at
   least a committed placeholder page saying the frontend was not built, which
   the web build replaces (`remote.md` "Web app").
