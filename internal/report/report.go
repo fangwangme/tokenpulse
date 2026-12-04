@@ -362,6 +362,7 @@ func (s *Service) Report(params Params) (Report, error) {
 		FirstDay:  first,
 		ScannedAt: scannedAt,
 		Layout:    layoutFor(from, to),
+		Models:    []ModelSummary{},
 	}
 	report.Days, err = daysFor(db, agents, from, to)
 	if err != nil {
@@ -486,7 +487,7 @@ func daysFor(db *sql.DB, agents []string, from, to time.Time) ([]DaySummary, err
 		return nil, err
 	}
 	defer rows.Close()
-	var out []DaySummary
+	out := []DaySummary{}
 	for rows.Next() {
 		var day DaySummary
 		if err := rows.Scan(&day.Date, &day.Cost, &day.Tokens, &day.Input, &day.Output, &day.CacheRead,
@@ -547,7 +548,7 @@ func modelsFor(db *sql.DB, agents []string, from, to time.Time) ([]ModelSummary,
 		return nil, err
 	}
 	defer rows.Close()
-	var out []ModelSummary
+	out := []ModelSummary{}
 	for rows.Next() {
 		var model ModelSummary
 		var unpriced int

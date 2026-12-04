@@ -129,6 +129,8 @@ function normalizeProvider(provider: string): string {
 function normalizeUsage(payload: UsageGetPayload): UsageGetPayload {
   return {
     ...payload,
+    days: payload.days ?? [],
+    models: payload.models ?? [],
     comparison: payload.comparison
       ? {
           from: payload.comparison.from,
