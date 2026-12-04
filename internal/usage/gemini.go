@@ -13,11 +13,15 @@ import (
 )
 
 // GeminiParser reads Gemini CLI session files (legacy JSON and streamed JSONL).
-type GeminiParser struct{}
+type GeminiParser struct {
+	cursors FileCursorStore
+}
 
 const geminiParserVersion = "gemini-v3"
 
 func NewGeminiParser() *GeminiParser { return &GeminiParser{} }
+
+func (p *GeminiParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *GeminiParser) Name() string                     { return "gemini" }
 func (p *GeminiParser) ParserVersion() string            { return geminiParserVersion }
@@ -39,12 +43,12 @@ type GeminiTokens struct {
 }
 
 func (t GeminiTokens) Breakdown() provider.TokenBreakdown {
-	input := max64(deref(t.Input), 0)
-	output := max64(deref(t.Output), 0)
-	cacheRead := max64(deref(t.Cached), 0)
-	reasoning := max64(deref(t.Thoughts), 0)
-	tool := max64(deref(t.Tool), 0)
-	total := max64(deref(t.Total), 0)
+	input := max(deref(t.Input), 0)
+	output := max(deref(t.Output), 0)
+	cacheRead := max(deref(t.Cached), 0)
+	reasoning := max(deref(t.Thoughts), 0)
+	tool := max(deref(t.Tool), 0)
+	total := max(deref(t.Total), 0)
 	if total > 0 && total == input+output+reasoning+tool {
 		input -= cacheRead
 		if input < 0 {
@@ -72,7 +76,14 @@ func (p *GeminiParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error
 				filtered = append(filtered, file)
 			}
 		}
+		var cursors []FileCursor
+		if since != nil {
+			filtered, cursors = FilterChangedFiles(p.cursors, geminiParserVersion, filtered)
+		} else {
+			cursors = FileCursorsFor(filtered, geminiParserVersion)
+		}
 		all = append(all, ParseFilesParallel(filtered, p.parseFile)...)
+		SaveParsedFileCursors(p.cursors, cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil
@@ -126,11 +137,15 @@ func (p *GeminiParser) parseJSON(path string) []provider.UnifiedMessage {
 		} else if ts, ok := parseRFC3339Millis(session.StartTime); ok {
 			timestamp = ts
 		}
+		tokens := message.Tokens.Breakdown()
+		if tokens.IsEmpty() {
+			continue
+		}
 		key := message.ID
 		if key == "" {
 			key = sessionID + ":" + itoaInt(index) + ":" + message.Model + ":" + strconvI64(deref(message.Tokens.Input))
 		}
-		msg := provider.NewMessage("gemini", message.Model, "google", sessionID, key, timestamp, message.Tokens.Breakdown())
+		msg := provider.NewMessage("gemini", message.Model, "google", sessionID, key, timestamp, tokens)
 		msg.ParserVersion = geminiParserVersion
 		messages = append(messages, msg)
 	}
@@ -144,7 +159,7 @@ func (p *GeminiParser) parseJSONL(path string) []provider.UnifiedMessage {
 	}
 	defer file.Close()
 	sessionID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	var fallback int64
+	var lastUpdated, startTime int64
 	var messages []provider.UnifiedMessage
 	positions := map[string]int{}
 	scanner := bufio.NewScanner(file)
@@ -157,40 +172,47 @@ func (p *GeminiParser) parseJSONL(path string) []provider.UnifiedMessage {
 		if line == "" {
 			continue
 		}
-		var value map[string]any
-		if err := json.Unmarshal([]byte(line), &value); err != nil {
+		var entry struct {
+			SessionID   string        `json:"sessionId"`
+			StartTime   string        `json:"startTime"`
+			LastUpdated string        `json:"lastUpdated"`
+			ID          string        `json:"id"`
+			Timestamp   string        `json:"timestamp"`
+			Type        string        `json:"type"`
+			Model       string        `json:"model"`
+			Tokens      *GeminiTokens `json:"tokens"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			continue
 		}
-		if id, ok := value["sessionId"].(string); ok {
-			sessionID = id
+		if entry.SessionID != "" {
+			sessionID = entry.SessionID
 		}
-		for _, field := range []string{"lastUpdated", "startTime"} {
-			if s, ok := value[field].(string); ok {
-				if ts, ok := parseRFC3339Millis(s); ok {
-					fallback = ts
-				}
-			}
+		if ts, ok := parseRFC3339Millis(entry.LastUpdated); ok {
+			lastUpdated = ts
 		}
-		if t, _ := value["type"].(string); t != "gemini" {
+		if ts, ok := parseRFC3339Millis(entry.StartTime); ok {
+			startTime = ts
+		}
+		if entry.Type != "gemini" || entry.Model == "" || entry.Tokens == nil {
 			continue
 		}
-		modelID, _ := value["model"].(string)
-		tokensRaw, ok := value["tokens"]
-		if modelID == "" || !ok {
-			continue
+		timestamp := lastUpdated
+		if timestamp == 0 {
+			timestamp = startTime
 		}
-		tokens := geminiTokensFromValue(tokensRaw)
-		timestamp := fallback
-		if s, ok := value["timestamp"].(string); ok {
-			if ts, ok := parseRFC3339Millis(s); ok {
-				timestamp = ts
-			}
+		if ts, ok := parseRFC3339Millis(entry.Timestamp); ok {
+			timestamp = ts
 		}
-		key, _ := value["id"].(string)
+		key := entry.ID
 		if key == "" {
-			key = sessionID + ":" + itoaInt(idx) + ":" + modelID + ":" + strconvI64(deref(tokens.Input))
+			key = sessionID + ":" + itoaInt(idx) + ":" + entry.Model + ":" + strconvI64(deref(entry.Tokens.Input))
 		}
-		msg := provider.NewMessage("gemini", modelID, "google", sessionID, key, timestamp, tokens.Breakdown())
+		tokens := entry.Tokens.Breakdown()
+		if tokens.IsEmpty() {
+			continue
+		}
+		msg := provider.NewMessage("gemini", entry.Model, "google", sessionID, key, timestamp, tokens)
 		msg.ParserVersion = geminiParserVersion
 		if pos, ok := positions[key]; ok {
 			messages[pos] = msg
@@ -200,16 +222,4 @@ func (p *GeminiParser) parseJSONL(path string) []provider.UnifiedMessage {
 		}
 	}
 	return messages
-}
-
-func geminiTokensFromValue(raw any) GeminiTokens {
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return GeminiTokens{}
-	}
-	var tokens GeminiTokens
-	if err := json.Unmarshal(data, &tokens); err != nil {
-		return GeminiTokens{}
-	}
-	return tokens
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -104,7 +106,7 @@ func (m *model) heatmapDateAt(bodyArea rect, col, row int) (string, bool) {
 	}
 	gridWidth := inner.w - 5
 	start := mondayOf(from)
-	totalDays := int(to.Sub(start).Hours()/24) + 1
+	totalDays := dayCountInclusive(start, to)
 	totalWeeks := max((totalDays+6)/7, 1)
 	displayCols := max(min(gridWidth/2, totalWeeks), 1)
 	firstWeek := max(totalWeeks-displayCols, 0)
@@ -171,7 +173,7 @@ func (m *model) drawHeatmap(c *canvas, area rect) {
 		return
 	}
 	start := mondayOf(from)
-	totalDays := int(to.Sub(start).Hours()/24) + 1
+	totalDays := dayCountInclusive(start, to)
 	totalWeeks := max((totalDays+6)/7, 1)
 	displayCols := max(min(gridWidth/2, totalWeeks), 1)
 	firstWeek := max(totalWeeks-displayCols, 0)
@@ -195,7 +197,7 @@ func (m *model) drawHeatmap(c *canvas, area rect) {
 			continue
 		}
 		labels = append(labels, monthLabel{
-			col:  int(day.Sub(visibleStart).Hours()/24) / 7,
+			col:  civilDaysBetween(visibleStart, day) / 7,
 			text: day.Format("Jan"),
 		})
 		lastMonth = int(day.Month())
@@ -328,7 +330,19 @@ func emptyHeatColor(value, maxValue float64, thresholds [4]float64, palette [5]l
 }
 
 func readableForeground(background lipgloss.Color) lipgloss.Color {
-	// Heatmap cells are saturated; dark text keeps the selected diamond legible.
+	hex := strings.TrimPrefix(string(background), "#")
+	if len(hex) == 6 {
+		value, err := strconv.ParseUint(hex, 16, 32)
+		if err == nil {
+			r := int(value >> 16 & 0xff)
+			g := int(value >> 8 & 0xff)
+			b := int(value & 0xff)
+			if (299*r+587*g+114*b)/1000 > 140 {
+				return rgb(15, 23, 42)
+			}
+			return rgb(248, 250, 252)
+		}
+	}
 	return rgb(15, 23, 42)
 }
 

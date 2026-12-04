@@ -2,7 +2,7 @@
 
 import type { UsagePreset } from "../types";
 
-export type UsageScanInterval = "1m" | "2m" | "5m" | "10m" | "15m";
+export type UsageScanInterval = "off" | "1m" | "2m" | "5m" | "10m" | "15m";
 
 /** Quota providers in default display order, in TokenPulse's internal names. */
 export const QUOTA_PROVIDER_KEYS = ["claude", "codex", "opencode", "antigravity"] as const;
@@ -31,6 +31,7 @@ export const AGENT_NAMES: Record<string, string> = {
 export const USAGE_PRESETS: UsagePreset[] = ["today", "7d", "30d", "year", "all", "custom"];
 
 const SCAN_INTERVAL_MS: Record<UsageScanInterval, number> = {
+  "off": 300_000,
   "1m": 60_000,
   "2m": 120_000,
   "5m": 300_000,
@@ -40,9 +41,11 @@ const SCAN_INTERVAL_MS: Record<UsageScanInterval, number> = {
 
 export const SCAN_INTERVALS = Object.keys(SCAN_INTERVAL_MS) as UsageScanInterval[];
 
-/** The server's refresh interval is in seconds; 0 falls back to the 15m default. */
+/** The server's refresh interval is in seconds; 0 means clients refresh every 5 minutes. */
 export function secondsToScanInterval(seconds: number): UsageScanInterval {
   switch (seconds) {
+    case 0:
+      return "off";
     case 60:
       return "1m";
     case 120:

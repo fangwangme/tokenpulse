@@ -98,7 +98,12 @@ func (f *CodexFetcher) Fetch() (*provider.QuotaSnapshot, error) {
 		}
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
-	req, _ := http.NewRequest(http.MethodGet, f.UsageURL, nil)
+	req, err := http.NewRequest(http.MethodGet, f.UsageURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	creditsCh := make(chan []provider.RateLimitResetCredit, 1)
+	go func() { creditsCh <- f.fetchResetCredits(tokens.AccessToken, client) }()
 	req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
@@ -123,7 +128,7 @@ func (f *CodexFetcher) Fetch() (*provider.QuotaSnapshot, error) {
 		return nil, err
 	}
 	snapshot.Account = jwtEmail(tokens.IDToken)
-	snapshot.RateLimitResetCredits = f.fetchResetCredits(tokens.AccessToken, client)
+	snapshot.RateLimitResetCredits = <-creditsCh
 	return snapshot, nil
 }
 

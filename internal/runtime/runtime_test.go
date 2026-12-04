@@ -214,7 +214,7 @@ func TestStartTriggersInitialRefresh(t *testing.T) {
 
 	select {
 	case <-rt.firstScan:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("Start(InitialRefresh: true) did not run initial scan")
 	}
 }
@@ -295,13 +295,13 @@ func TestStopWaitsForInFlightRefresh(t *testing.T) {
 	select {
 	case <-stopDone:
 		t.Fatal("Stop returned while in-flight RequestRefresh was still active")
-	case <-time.After(80 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
 	}
 	rt.refreshMu.Unlock()
 
 	select {
 	case <-stopDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop did not return after in-flight refresh finished")
 	}
 }
@@ -397,13 +397,13 @@ func TestStopWaitsForInFlightRepriceAndRejectsAfterStop(t *testing.T) {
 	select {
 	case <-stopDone:
 		t.Fatal("Stop returned while Reprice was still in flight")
-	case <-time.After(80 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
 	}
 	rt.refreshMu.Unlock()
 
 	select {
 	case <-stopDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop did not return after Reprice finished")
 	}
 

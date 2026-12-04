@@ -83,8 +83,11 @@ agent session files / APIs
 serve-owned scan and cache; otherwise it scans in the background and shows the
 TUI immediately. `--no-scan` always reads the cached ledger. Read-only commands
 open SQLite with `mode=ro`, so a concurrent scan cannot produce
-`SQLITE_BUSY`. `serve` warms its caches, then refreshes usage and quota on the
-configured interval.
+`SQLITE_BUSY`. `serve` opens its local socket and warms its caches first, then
+refreshes usage and quota immediately and on the configured interval. When
+`display.auto_refresh_secs` is 0, the background loop stops after the startup
+refresh and open foreground TUI/Web clients request a refresh every five
+minutes, deduplicated on the server.
 
 ### Data model
 

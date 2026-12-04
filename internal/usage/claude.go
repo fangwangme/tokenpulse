@@ -37,11 +37,15 @@ type SessionPreservingParser interface {
 }
 
 // ClaudeParser reads Claude Code transcripts.
-type ClaudeParser struct{}
+type ClaudeParser struct {
+	cursors FileCursorStore
+}
 
 const claudeParserVersion = "claude-v4"
 
 func NewClaudeParser() *ClaudeParser { return &ClaudeParser{} }
+
+func (p *ClaudeParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *ClaudeParser) Name() string                     { return "claude" }
 func (p *ClaudeParser) ParserVersion() string            { return claudeParserVersion }
@@ -83,9 +87,16 @@ func (p *ClaudeParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error
 	positions := map[string]int{}
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
+		var cursors []FileCursor
+		if since != nil {
+			files, cursors = FilterChangedFiles(p.cursors, claudeParserVersion, files)
+		} else {
+			cursors = FileCursorsFor(files, claudeParserVersion)
+		}
 		for _, msg := range ParseFilesParallel(files, p.parseFile) {
 			upsertClaudeMessage(&all, positions, msg)
 		}
+		SaveParsedFileCursors(p.cursors, cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil
@@ -136,10 +147,10 @@ func (p *ClaudeParser) parseFile(path string) []provider.UnifiedMessage {
 				strconv.FormatInt(deref(usage.InputTokens), 10) + ":" + strconv.FormatInt(deref(usage.OutputTokens), 10) + ":" + strconv.FormatInt(deref(usage.CacheReadInputTokens), 10)
 		}
 		tokens := provider.TokenBreakdown{
-			Input:      max64(deref(usage.InputTokens), 0),
-			Output:     max64(deref(usage.OutputTokens), 0),
-			CacheRead:  max64(deref(usage.CacheReadInputTokens), 0),
-			CacheWrite: max64(deref(usage.CacheCreationInputTokens), 0),
+			Input:      max(deref(usage.InputTokens), 0),
+			Output:     max(deref(usage.OutputTokens), 0),
+			CacheRead:  max(deref(usage.CacheReadInputTokens), 0),
+			CacheWrite: max(deref(usage.CacheCreationInputTokens), 0),
 		}
 		if tokens.IsEmpty() {
 			continue
@@ -262,7 +273,7 @@ func deref(v *int64) int64 {
 	return *v
 }
 
-func max64(a, b int64) int64 {
+func max(a, b int64) int64 {
 	if a > b {
 		return a
 	}

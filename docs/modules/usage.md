@@ -38,11 +38,15 @@ every read.
 
 - `usage_messages` — one row per ledger key with token counts, stored cost and
   the `unpriced` flag;
-- `daily_model_usage` — the rollups the CLI summary reads;
-- `source_refresh_state` — the incremental refresh anchor;
+- `daily_model_usage` / `daily_session_usage` — the rollups reports and the CLI
+  summary read;
+- `scanned_files` — per-file cursors for append-only JSONL sources;
+- `source_refresh_state` — the incremental refresh anchor and per-source scan
+  health (`last_attempt_at`, `last_success_at`, `error`);
 - `model_price_periods` / `model_releases` — see [`pricing.md`](pricing.md);
 - `app_state` — `scanned_at` and reprice time.
 
-Parser versions are unchanged from 0.6.16, so an upgrade never triggers a
-stale-parser rebuild. A 0.6.x database migrates in place with a
-`*.pre-0.7.<timestamp>.bak` backup (0600).
+A parser version change triggers a stale-parser rebuild. A 0.6.x database
+migrates in place with a `*.pre-0.7.<timestamp>.bak` backup (0600); a database
+from the 0.8 series gets a `*.pre-0.8.<timestamp>.bak` backup when the
+cache-rate and source-health columns are added.

@@ -25,7 +25,6 @@ type AntigravityParser struct {
 	CacheRoot    string
 	Releases     ReleaseMap
 	RebuildCache bool
-	SkipSync     bool
 	// SkipLanguageServers keeps fixtures and tests away from this machine's
 	// real Antigravity processes; local conversation databases still sync.
 	SkipLanguageServers bool
@@ -61,14 +60,12 @@ func (p *AntigravityParser) SetSyncCursor(ms *int64)      { p.SyncCursorMs = ms 
 func (p *AntigravityParser) SetDebugLogger(l *log.Logger) { p.DebugLogger = l }
 
 func (p *AntigravityParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
-	if !p.SkipSync {
-		if err := p.sync(since); err != nil {
-			_ = err
-		}
+	if err := p.sync(since); err != nil {
+		return nil, err
 	}
 	aliases := loadAliasHistory(p.CacheRoot)
 	if err := p.normalizeCache(aliases, since); err != nil {
-		_ = err
+		return nil, err
 	}
 
 	conn, err := openAntigravityCache(p.CacheRoot)
@@ -107,7 +104,7 @@ ORDER BY timestamp ASC`
 			&row.timestamp, &row.tokens.Input, &row.tokens.Output, &row.tokens.CacheRead,
 			&row.tokens.CacheWrite, &row.tokens.Reasoning, &row.pricingDay, &row.servedModel, &row.modelEnum,
 			&row.displayName); err != nil {
-			continue
+			return nil, err
 		}
 		msg := provider.NewMessage("antigravity", row.modelID, row.providerID, row.sessionID, row.messageKey, row.timestamp, row.tokens)
 		msg.ClientDetail = row.client
@@ -554,8 +551,8 @@ func normalizeAntigravityTokens(input, totalOutput, responseOutput, cacheRead, c
 		output = responseOutput
 	}
 	return provider.TokenBreakdown{
-		Input: max64(input, 0), Output: max64(output, 0), CacheRead: max64(cacheRead, 0),
-		CacheWrite: max64(cacheWrite, 0), Reasoning: max64(reasoning, 0),
+		Input: max(input, 0), Output: max(output, 0), CacheRead: max(cacheRead, 0),
+		CacheWrite: max(cacheWrite, 0), Reasoning: max(reasoning, 0),
 	}, true
 }
 
@@ -668,7 +665,7 @@ func (p *AntigravityParser) sync(since *time.Time) error {
 	cached := loadCachedSessions(db)
 	aliases := loadAliasHistory(p.CacheRoot)
 	if err := syncLocalConversations(db, home, cached, p.RebuildCache, aliases, p.Releases); err != nil {
-		_ = err
+		return err
 	}
 	// Language-server sync compares against what is stored now, including
 	// the conversations just written above.

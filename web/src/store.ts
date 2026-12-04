@@ -51,7 +51,6 @@ interface AppState {
   quotaProviderOrder: string[];
   quotaDisplay: "remaining" | "used";
   accountDisplay: "none" | "plan" | "full";
-  quotaShowAccount: boolean;
   usageScanInterval: UsageScanInterval;
   settings: Record<string, unknown>;
   agents: string[];
@@ -112,7 +111,6 @@ export const state = createMutable<AppState>({
   quotaProviderOrder: [...QUOTA_PROVIDER_KEYS],
   quotaDisplay: "remaining",
   accountDisplay: "full",
-  quotaShowAccount: true,
   usageScanInterval: "15m",
   settings: {},
   agents: [],
@@ -166,10 +164,13 @@ export function createScrollNavHandler(): (e: Event & { currentTarget: HTMLEleme
   };
 }
 
+let toastSeq = 0;
+
 export function showToast(message: string): void {
   state.toast = message;
+  const seq = ++toastSeq;
   window.setTimeout(() => {
-    if (state.toast === message) state.toast = "";
+    if (seq === toastSeq) state.toast = "";
   }, 3200);
 }
 

@@ -2,6 +2,7 @@
 package scan
 
 import (
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -83,6 +84,9 @@ func (s *Scanner) Run(options Options) error {
 	versions := map[string]string{}
 	for _, parser := range parsers {
 		versions[parser.Name()] = parser.ParserVersion()
+		if setter, ok := parser.(usage.SetFileCursorStore); ok {
+			setter.SetFileCursorStore(s.Store)
+		}
 	}
 	stale := map[string]bool{}
 	if !options.RebuildAll && options.RefreshFrom == nil {
@@ -182,8 +186,17 @@ func (s *Scanner) Run(options Options) error {
 	}
 
 	recordsRefresh := options.Since == nil && options.RefreshFrom == nil
+	attemptedAt := time.Now().UnixMilli()
+	failed := 0
 	for _, result := range results {
+		if err := s.Store.RecordSourceAttempt(result.target.parser.Name(), attemptedAt); err != nil {
+			return err
+		}
 		if result.err != nil {
+			failed++
+			if err := s.Store.RecordSourceError(result.target.parser.Name(), attemptedAt, result.err.Error()); err != nil {
+				return err
+			}
 			continue
 		}
 		messages := result.messages
@@ -208,7 +221,12 @@ func (s *Scanner) Run(options Options) error {
 				}
 			}
 			if recordsRefresh {
-				_ = s.Store.RecordRefreshStarted(result.target.parser.Name(), refreshStarted)
+				if err := s.Store.RecordRefreshStarted(result.target.parser.Name(), refreshStarted); err != nil {
+					return err
+				}
+			}
+			if err := s.Store.RecordSourceSuccess(result.target.parser.Name(), attemptedAt); err != nil {
+				return err
 			}
 			if result.target.parser.Name() == "codex" && result.target.full && codexRepair {
 				if err := s.Store.MarkMigration(codexRepairMigration); err != nil {
@@ -241,11 +259,17 @@ func (s *Scanner) Run(options Options) error {
 				return err
 			}
 		}
+		if err := s.Store.RecordSourceSuccess(result.target.parser.Name(), attemptedAt); err != nil {
+			return err
+		}
 		if result.target.parser.Name() == "codex" && result.target.full && codexRepair {
 			if err := s.Store.MarkMigration(codexRepairMigration); err != nil {
 				return err
 			}
 		}
+	}
+	if failed == len(results) && len(results) > 0 {
+		return errors.New("every usage source failed to parse; see the per-source errors in /api/state")
 	}
 	if err := s.Report.SetScannedAt(time.Now().UnixMilli()); err != nil {
 		return err

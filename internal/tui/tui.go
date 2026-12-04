@@ -18,13 +18,13 @@ import (
 )
 
 type Options struct {
-	DataDir        string
-	Scanner        *scan.Scanner
-	Config         config.Config
-	ConfigManager  *config.Manager
-	Since          *time.Time
-	RefreshPricing bool
-	NoScan         bool
+	DataDir       string
+	Scanner       *scan.Scanner
+	Config        config.Config
+	ConfigManager *config.Manager
+	Since         *time.Time
+	NoScan        bool
+	Debug         bool
 }
 
 const (
@@ -83,13 +83,14 @@ type model struct {
 	eventCancel func()
 	webBusy     bool
 
-	status      string
-	statusLevel int
-	statusAt    time.Time
-	toast       string
-	toastAt     time.Time
-	refreshedAt time.Time
-	recovery    *recoveryState
+	status          string
+	statusLevel     int
+	statusAt        time.Time
+	toast           string
+	toastAt         time.Time
+	refreshedAt     time.Time
+	lastAutoRequest time.Time
+	recovery        *recoveryState
 
 	preset     string
 	basePreset string
@@ -823,6 +824,10 @@ func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
 	if msg.status.FetchedAt != previous.FetchedAt {
 		cmds = append(cmds, m.fetchQuotaCmd())
 	}
+	if m.configValue().Display.AutoRefreshSecs == 0 && time.Since(m.lastAutoRequest) >= 5*time.Minute {
+		m.lastAutoRequest = time.Now()
+		cmds = append(cmds, m.refreshCmd())
+	}
 	cmds = append(cmds, m.statusPollCmd())
 	return m, tea.Batch(cmds...)
 }
@@ -1161,7 +1166,7 @@ func (m *model) shiftRange(direction int) tea.Cmd {
 	if err1 != nil || err2 != nil {
 		return nil
 	}
-	length := int(to.Sub(from).Hours()/24) + 1
+	length := dayCountInclusive(from, to)
 	shift := direction * length
 	today := startOfToday()
 	newFrom := from.AddDate(0, 0, shift)
@@ -1373,7 +1378,11 @@ func (m *model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "s":
 		m.filterOpen = false
 	case "a":
+		scanAntigravity := m.configValue().Display.ScanAntigravity
 		for _, agent := range report.AllAgents {
+			if agent == "antigravity" && !scanAntigravity {
+				continue
+			}
 			m.agents[agent] = true
 		}
 		m.invalidateUsage()

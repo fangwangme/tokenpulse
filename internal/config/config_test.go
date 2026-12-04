@@ -85,9 +85,6 @@ func TestInvalidFileIsNeverOverwritten(t *testing.T) {
 	if err := manager.DisableProvider("claude"); err == nil {
 		t.Fatal("disable accepted an invalid file")
 	}
-	if _, err := manager.ToggleAgentSessionKeeper("claude"); err == nil {
-		t.Fatal("toggle accepted an invalid file")
-	}
 	cfg := Default()
 	if err := manager.Save(&cfg); err == nil {
 		t.Fatal("save accepted an invalid file")

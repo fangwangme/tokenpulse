@@ -46,6 +46,17 @@ func insertMessage(t *testing.T, db *sql.DB, msg provider.UnifiedMessage, cost f
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := usage.RebuildDaily(tx, msg.Date, time.Now().UnixMilli()); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func sample(day string, at time.Time, session, key, model string, tokens, cost float64) provider.UnifiedMessage {

@@ -340,12 +340,15 @@ func (m *model) drawQuotaDetailLine(c *canvas, area rect, window provider.RateWi
 		x += len([]rune(reset)) + 3
 	}
 	remaining := max(100-window.UsedPercent, 0)
-	used := fmt.Sprintf("used %.0f%%", window.UsedPercent)
-	c.set(x, area.y, used, fgStyle(color))
-	x += len(used) + 3
-	remainingText := fmt.Sprintf("remaining %.0f%%", remaining)
-	c.set(x, area.y, remainingText, fgStyle(color))
-	x += len(remainingText)
+	if displayMode == config.QuotaUsed {
+		used := fmt.Sprintf("used %.0f%%", window.UsedPercent)
+		c.set(x, area.y, used, fgStyle(color))
+		x += len(used)
+	} else {
+		remainingText := fmt.Sprintf("remaining %.0f%%", remaining)
+		c.set(x, area.y, remainingText, fgStyle(color))
+		x += len(remainingText)
+	}
 	if pace != nil {
 		text, paceColor := paceText(theme, pace)
 		x += 3

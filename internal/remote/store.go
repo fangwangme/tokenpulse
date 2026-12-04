@@ -33,6 +33,11 @@ type Session struct {
 type StateStore struct {
 	Path string
 	mu   sync.Mutex
+
+	mtime    time.Time
+	size     int64
+	cached   State
+	hasCache bool
 }
 
 func NewStateStore(dataDir string) *StateStore {
@@ -60,6 +65,10 @@ func (s *StateStore) Load() (State, error) {
 }
 
 func (s *StateStore) loadLocked() (State, error) {
+	info, statErr := os.Stat(s.Path)
+	if statErr == nil && s.hasCache && s.mtime.Equal(info.ModTime()) && s.size == info.Size() {
+		return cloneState(s.cached), nil
+	}
 	content, err := os.ReadFile(s.Path)
 	if err == nil {
 		var state State
@@ -68,6 +77,12 @@ func (s *StateStore) loadLocked() (State, error) {
 		}
 		if state.Token == "" {
 			return State{}, errors.New("remote state has no token")
+		}
+		if statErr == nil {
+			s.mtime = info.ModTime()
+			s.size = info.Size()
+			s.cached = cloneState(state)
+			s.hasCache = true
 		}
 		return state, nil
 	}
@@ -118,11 +133,23 @@ func (s *StateStore) saveLocked(state State) error {
 	if err := os.Rename(name, s.Path); err != nil {
 		return err
 	}
+	if info, err := os.Stat(s.Path); err == nil {
+		s.mtime = info.ModTime()
+		s.size = info.Size()
+		s.cached = cloneState(state)
+		s.hasCache = true
+	}
 	if directoryFile, err := os.Open(directory); err == nil {
 		_ = directoryFile.Sync()
 		_ = directoryFile.Close()
 	}
 	return nil
+}
+
+func cloneState(state State) State {
+	out := state
+	out.Sessions = append([]Session(nil), state.Sessions...)
+	return out
 }
 
 // Token returns the remote token.

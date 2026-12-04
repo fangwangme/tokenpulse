@@ -21,6 +21,7 @@ import (
 
 	"github.com/fangwangme/tokenpulse/internal/modelid"
 	"github.com/fangwangme/tokenpulse/internal/provider"
+	"github.com/fangwangme/tokenpulse/internal/usage"
 )
 
 const (
@@ -33,13 +34,15 @@ const (
 
 // Price is one model's selected price, rates in USD per million tokens.
 type Price struct {
-	Input       float64 `json:"input"`
-	Output      float64 `json:"output"`
-	CacheRead   float64 `json:"cacheRead"`
-	CacheWrite  float64 `json:"cacheWrite"`
-	Tier        string  `json:"tier"`
-	Source      string  `json:"source"`
-	ReleaseDate string  `json:"releaseDate,omitempty"`
+	Input         float64 `json:"input"`
+	Output        float64 `json:"output"`
+	CacheRead     float64 `json:"cacheRead"`
+	CacheWrite    float64 `json:"cacheWrite"`
+	CacheReadSet  bool    `json:"cacheReadSet,omitempty"`
+	CacheWriteSet bool    `json:"cacheWriteSet,omitempty"`
+	Tier          string  `json:"tier"`
+	Source        string  `json:"source"`
+	ReleaseDate   string  `json:"releaseDate,omitempty"`
 }
 
 type cacheFile struct {
@@ -92,7 +95,8 @@ func ownerFor(key string) (owner, bool) {
 	switch {
 	case startsFamily(key, "claude"):
 		return owners["anthropic"], true
-	case startsFamily(key, "gpt"), startsFamily(key, "codex"), startsFamily(key, "chatgpt"):
+	case startsFamily(key, "gpt"), startsFamily(key, "codex"), startsFamily(key, "chatgpt"),
+		startsFamily(key, "o1"), startsFamily(key, "o3"), startsFamily(key, "o4"):
 		return owners["openai"], true
 	case startsFamily(key, "gemini"):
 		return owners["google"], true
@@ -130,10 +134,12 @@ func rawModelID(id string) string {
 	return spelling(id)
 }
 
+var spellingReplacer = strings.NewReplacer(".", "-", "_", "-", " ", "-")
+
 // spelling applies the ledger's spelling normalization only.
 func spelling(id string) string {
 	normalized := strings.ToLower(strings.TrimSpace(id))
-	normalized = strings.NewReplacer(".", "-", "_", "-", " ", "-").Replace(normalized)
+	normalized = spellingReplacer.Replace(normalized)
 	for _, prefix := range []string{"antigravity-", "anti-gravity-"} {
 		normalized = strings.TrimPrefix(normalized, prefix)
 	}
@@ -141,7 +147,8 @@ func spelling(id string) string {
 }
 
 func sameRates(a, b Price) bool {
-	return a.Input == b.Input && a.Output == b.Output && a.CacheRead == b.CacheRead && a.CacheWrite == b.CacheWrite
+	return a.Input == b.Input && a.Output == b.Output && a.CacheRead == b.CacheRead &&
+		a.CacheWrite == b.CacheWrite && a.CacheReadSet == b.CacheReadSet && a.CacheWriteSet == b.CacheWriteSet
 }
 
 func resolveCollision(provider, key string, entries []entry) (entry, bool) {
@@ -234,12 +241,8 @@ func indexModelsDev(data map[string]any) providerCatalog {
 				Input: input, Output: output,
 				Tier: "official-global", Source: provider,
 			}
-			if hasRead {
-				price.CacheRead = cacheRead
-			}
-			if hasWrite {
-				price.CacheWrite = cacheWrite
-			}
+			price.CacheRead, price.CacheReadSet = cacheRead, hasRead
+			price.CacheWrite, price.CacheWriteSet = cacheWrite, hasWrite
 			if o, official := ownerFor(key); official {
 				isOfficial := false
 				for _, p := range o.global {
@@ -292,10 +295,10 @@ func indexLitellm(data map[string]any) providerCatalog {
 			Tier: "official-global", Source: provider,
 		}
 		if read, ok := number(model["cache_read_input_token_cost"]); ok {
-			price.CacheRead = read * 1_000_000
+			price.CacheRead, price.CacheReadSet = read*1_000_000, true
 		}
 		if write, ok := number(model["cache_creation_input_token_cost"]); ok {
-			price.CacheWrite = write * 1_000_000
+			price.CacheWrite, price.CacheWriteSet = write*1_000_000, true
 		}
 		if raw[provider] == nil {
 			raw[provider] = map[string][]entry{}
@@ -375,17 +378,19 @@ func selectCatalog(modelsDev, litellm providerCatalog) map[string]Price {
 
 // Service owns the catalog and its periods.
 type Service struct {
-	mu        sync.Mutex
-	CachePath string
-	UsageDB   string
-	Catalog   map[string]Price
-	FetchedAt time.Time
-	NextRetry time.Time
-	Loaded    bool
-	client    *http.Client
-	Now       func() time.Time
-	Fetch     func(url string) ([]byte, error)
-	dirty     bool
+	mu          sync.Mutex
+	CachePath   string
+	UsageDB     string
+	Catalog     map[string]Price
+	FetchedAt   time.Time
+	NextRetry   time.Time
+	Loaded      bool
+	client      *http.Client
+	Now         func() time.Time
+	Fetch       func(url string) ([]byte, error)
+	dirty       bool
+	refreshing  bool
+	refreshDone chan struct{}
 }
 
 func NewService(dataDir, usageDB string) *Service {
@@ -405,29 +410,49 @@ func (s *Service) Available() bool {
 
 // Load reads the disk cache and refreshes it when stale. A failed fetch keeps
 // the previous catalog. When force is set a fetch is attempted regardless of
-// age, and a failure with no catalog is an error.
+// age, and a failure with no catalog is an error. Concurrent callers share one
+// in-flight fetch and never hold the mutex across the network request.
 func (s *Service) Load(force bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.Now()
-	if !s.Loaded {
-		s.loadCache()
-		s.Loaded = true
-	}
-	if force {
-		if err := s.refresh(); err != nil && len(s.Catalog) == 0 {
+	for {
+		s.mu.Lock()
+		now := s.Now()
+		if !s.Loaded {
+			s.loadCache()
+			s.Loaded = true
+		}
+		if s.refreshing {
+			done := s.refreshDone
+			s.mu.Unlock()
+			<-done
+			return nil
+		}
+		if !force {
+			if len(s.Catalog) > 0 && now.Sub(s.FetchedAt) <= dayDuration {
+				s.mu.Unlock()
+				return nil
+			}
+			if now.Before(s.NextRetry) {
+				s.mu.Unlock()
+				return nil
+			}
+		}
+		s.refreshing = true
+		s.refreshDone = make(chan struct{})
+		done := s.refreshDone
+		s.mu.Unlock()
+
+		err := s.fetchAndBuild()
+
+		s.mu.Lock()
+		s.refreshing = false
+		close(done)
+		empty := len(s.Catalog) == 0
+		s.mu.Unlock()
+		if force && err != nil && empty {
 			return err
 		}
 		return nil
 	}
-	if len(s.Catalog) > 0 && now.Sub(s.FetchedAt) <= dayDuration {
-		return nil
-	}
-	if now.Before(s.NextRetry) {
-		return nil
-	}
-	_ = s.refresh()
-	return nil
 }
 
 // Sync makes the stored periods match the catalog and backfills newly priced
@@ -438,25 +463,28 @@ func (s *Service) Sync(db *sql.DB) error {
 	}
 	s.mu.Lock()
 	dirty := s.dirty
-	s.dirty = false
-	empty := len(s.Catalog) > 0
+	available := len(s.Catalog) > 0
 	s.mu.Unlock()
-	if !empty {
+	if !available {
 		return nil
 	}
 	var count int
 	_ = db.QueryRow("SELECT COUNT(*) FROM model_price_periods").Scan(&count)
 	firstSync := count == 0
-	if dirty || firstSync {
-		changed, err := s.SyncPeriods(db)
-		if err != nil {
-			return err
-		}
-		if !firstSync {
-			for model := range changed {
-				if err := recomputeModelCosts(db, model); err != nil {
-					return err
-				}
+	if !dirty && !firstSync {
+		return nil
+	}
+	changed, err := s.SyncPeriods(db)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.dirty = false
+	s.mu.Unlock()
+	if !firstSync {
+		for model := range changed {
+			if err := recomputeModelCosts(db, model); err != nil {
+				return err
 			}
 		}
 	}
@@ -479,17 +507,21 @@ func (s *Service) loadCache() {
 	s.FetchedAt = time.UnixMilli(cached.FetchedAt)
 }
 
-func (s *Service) refresh() error {
+func (s *Service) fetchAndBuild() error {
+	s.mu.Lock()
+	client := s.client
+	customFetch := s.Fetch
+	s.mu.Unlock()
 	type result struct {
 		body []byte
 		err  error
 	}
 	fetch := func(url string) result {
-		if s.Fetch != nil {
-			body, err := s.Fetch(url)
+		if customFetch != nil {
+			body, err := customFetch(url)
 			return result{body: body, err: err}
 		}
-		resp, err := s.client.Get(url)
+		resp, err := client.Get(url)
 		if err != nil {
 			return result{err: err}
 		}
@@ -508,12 +540,12 @@ func (s *Service) refresh() error {
 	wg.Wait()
 
 	if modelsDevResult.err != nil {
-		s.NextRetry = s.Now().Add(retryDelay)
+		s.failRefresh()
 		return modelsDevResult.err
 	}
 	var modelsDevData map[string]any
 	if err := json.Unmarshal(modelsDevResult.body, &modelsDevData); err != nil {
-		s.NextRetry = s.Now().Add(retryDelay)
+		s.failRefresh()
 		return err
 	}
 	litellm := providerCatalog{}
@@ -525,22 +557,32 @@ func (s *Service) refresh() error {
 	}
 	selected := selectCatalog(indexModelsDev(modelsDevData), litellm)
 	if len(selected) == 0 {
-		s.NextRetry = s.Now().Add(retryDelay)
+		s.failRefresh()
 		return errors.New("catalog is empty")
 	}
+	now := s.Now()
+	s.mu.Lock()
 	s.Catalog = selected
 	s.dirty = true
-	now := s.Now()
 	s.FetchedAt = now
 	s.NextRetry = time.Time{}
+	s.mu.Unlock()
 	return s.writeCache(now)
 }
 
+func (s *Service) failRefresh() {
+	s.mu.Lock()
+	s.NextRetry = s.Now().Add(retryDelay)
+	s.mu.Unlock()
+}
+
 func (s *Service) writeCache(now time.Time) error {
-	entries := map[string]Price{}
+	s.mu.Lock()
+	entries := make(map[string]Price, len(s.Catalog))
 	for key, price := range s.Catalog {
 		entries[key] = price
 	}
+	s.mu.Unlock()
 	data, err := json.Marshal(cacheFile{SchemaVersion: cacheSchema, FetchedAt: now.UnixMilli(), Entries: entries})
 	if err != nil {
 		return err
@@ -548,7 +590,28 @@ func (s *Service) writeCache(now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(s.CachePath), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(s.CachePath, data, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(s.CachePath), ".pricing-cache-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, s.CachePath)
 }
 
 // CostFunc returns the ledger's cost function, reading the stored periods so
@@ -573,21 +636,23 @@ func (s *Service) CostFunc(db *sql.DB) (func(canonical, providerID, date string,
 
 // Period is one stored price period.
 type Period struct {
-	Model      string
-	From       string
-	To         string
-	Input      float64
-	Output     float64
-	CacheRead  float64
-	CacheWrite float64
-	Tier       string
-	Source     string
+	Model         string
+	From          string
+	To            string
+	Input         float64
+	Output        float64
+	CacheRead     float64
+	CacheWrite    float64
+	CacheReadSet  bool
+	CacheWriteSet bool
+	Tier          string
+	Source        string
 }
 
 // Periods returns every stored period.
 func LoadPeriods(db *sql.DB) ([]Period, error) {
 	rows, err := db.Query(`SELECT model, effective_from, COALESCE(effective_to, ''), input_rate, output_rate,
-        cache_read_rate, cache_write_rate, COALESCE(tier, ''), COALESCE(source, '')
+        cache_read_rate, cache_write_rate, cache_read_set, cache_write_set, COALESCE(tier, ''), COALESCE(source, '')
         FROM model_price_periods ORDER BY model, effective_from`)
 	if err != nil {
 		return nil, err
@@ -596,9 +661,12 @@ func LoadPeriods(db *sql.DB) ([]Period, error) {
 	var out []Period
 	for rows.Next() {
 		var p Period
-		if err := rows.Scan(&p.Model, &p.From, &p.To, &p.Input, &p.Output, &p.CacheRead, &p.CacheWrite, &p.Tier, &p.Source); err != nil {
+		var readSet, writeSet int
+		if err := rows.Scan(&p.Model, &p.From, &p.To, &p.Input, &p.Output, &p.CacheRead, &p.CacheWrite,
+			&readSet, &writeSet, &p.Tier, &p.Source); err != nil {
 			return nil, err
 		}
+		p.CacheReadSet, p.CacheWriteSet = readSet != 0, writeSet != 0
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -606,13 +674,13 @@ func LoadPeriods(db *sql.DB) ([]Period, error) {
 
 // Cost applies a period to a token breakdown.
 func (p Period) Cost(tokens provider.TokenBreakdown) float64 {
-	readRate := p.CacheRead
-	if readRate == 0 {
-		readRate = p.Input * 0.1
+	readRate := p.Input * 0.1
+	if p.CacheReadSet || p.CacheRead != 0 {
+		readRate = p.CacheRead
 	}
-	writeRate := p.CacheWrite
-	if writeRate == 0 {
-		writeRate = p.Input
+	writeRate := p.Input
+	if p.CacheWriteSet || p.CacheWrite != 0 {
+		writeRate = p.CacheWrite
 	}
 	return (float64(tokens.Input)*p.Input + float64(tokens.Output)*p.Output +
 		float64(tokens.CacheRead)*readRate + float64(tokens.CacheWrite)*writeRate +
@@ -651,7 +719,6 @@ func (s *Service) SyncPeriods(db *sql.DB) (map[string]bool, error) {
 	for model := range byModel {
 		models[model] = true
 	}
-	sort.Strings(keysOf(models))
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -696,7 +763,8 @@ func (s *Service) SyncPeriods(db *sql.DB) (map[string]bool, error) {
 			changed[model] = true
 			continue
 		}
-		if active.Input == price.Input && active.Output == price.Output && active.CacheRead == price.CacheRead && active.CacheWrite == price.CacheWrite {
+		if active.Input == price.Input && active.Output == price.Output && active.CacheRead == price.CacheRead &&
+			active.CacheWrite == price.CacheWrite && active.CacheReadSet == price.CacheReadSet && active.CacheWriteSet == price.CacheWriteSet {
 			if active.Tier != price.Tier || active.Source != price.Source {
 				if _, err := tx.Exec("UPDATE model_price_periods SET tier = ?1, source = ?2 WHERE model = ?3 AND effective_from = ?4",
 					price.Tier, price.Source, model, active.From); err != nil {
@@ -707,10 +775,10 @@ func (s *Service) SyncPeriods(db *sql.DB) (map[string]bool, error) {
 		}
 		if active.From >= today {
 			if _, err := tx.Exec(`UPDATE model_price_periods SET input_rate = ?1, output_rate = ?2,
-                cache_read_rate = ?3, cache_write_rate = ?4, tier = ?5, source = ?6
-                WHERE model = ?7 AND effective_from = ?8`,
-				price.Input, price.Output, price.CacheRead, price.CacheWrite, price.Tier, price.Source,
-				model, active.From); err != nil {
+                cache_read_rate = ?3, cache_write_rate = ?4, cache_read_set = ?5, cache_write_set = ?6,
+                tier = ?7, source = ?8 WHERE model = ?9 AND effective_from = ?10`,
+				price.Input, price.Output, price.CacheRead, price.CacheWrite, boolInt(price.CacheReadSet),
+				boolInt(price.CacheWriteSet), price.Tier, price.Source, model, active.From); err != nil {
 				return nil, err
 			}
 		} else {
@@ -733,14 +801,6 @@ func (s *Service) SyncPeriods(db *sql.DB) (map[string]bool, error) {
 	return changed, nil
 }
 
-func keysOf[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for key := range m {
-		out = append(out, key)
-	}
-	return out
-}
-
 func yesterdayOf(date string) string {
 	t, _ := time.ParseInLocation("2006-01-02", date, time.Local)
 	return t.AddDate(0, 0, -1).Format("2006-01-02")
@@ -748,10 +808,19 @@ func yesterdayOf(date string) string {
 
 func insertPeriod(tx *sql.Tx, model, from string, price Price) error {
 	_, err := tx.Exec(`INSERT INTO model_price_periods
-        (model, effective_from, effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate, tier, source)
-        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8)`,
-		model, from, price.Input, price.Output, price.CacheRead, price.CacheWrite, price.Tier, price.Source)
+        (model, effective_from, effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate,
+         cache_read_set, cache_write_set, tier, source)
+        VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
+		model, from, price.Input, price.Output, price.CacheRead, price.CacheWrite,
+		boolInt(price.CacheReadSet), boolInt(price.CacheWriteSet), price.Tier, price.Source)
 	return err
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 func syncReleases(db *sql.DB, catalog map[string]Price) error {
@@ -842,7 +911,7 @@ func BackfillUnpriced(db *sql.DB) error {
 		dates[u.date] = true
 	}
 	for date := range dates {
-		if err := rebuildDaily(tx, date); err != nil {
+		if err := usage.RebuildDaily(tx, date, time.Now().UnixMilli()); err != nil {
 			return err
 		}
 	}
@@ -856,28 +925,6 @@ func coveringPeriod(periods []Period, date string) (Period, bool) {
 		}
 	}
 	return Period{}, false
-}
-
-func rebuildDaily(tx *sql.Tx, date string) error {
-	if _, err := tx.Exec("DELETE FROM daily_model_usage WHERE date = ?1", date); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`INSERT INTO daily_model_usage (
-        date, source, provider_id, model_id, input_tokens, output_tokens, cache_read_tokens,
-        cache_write_tokens, reasoning_tokens, total_tokens, cost_usd, message_count, session_count, updated_at)
-    SELECT date, source, provider_id, canonical_model_id, SUM(input_tokens), SUM(output_tokens),
-        SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens),
-        SUM(cost_usd), COUNT(*), COUNT(DISTINCT session_id), ?2
-    FROM (
-        SELECT date, CASE WHEN source IN ('antigravity-cli','antigravity-desktop','antigravity-ide') THEN 'antigravity' ELSE source END AS source,
-            session_id, message_key, MAX(provider_id) AS provider_id, MAX(canonical_model_id) AS canonical_model_id,
-            MAX(input_tokens) AS input_tokens, MAX(output_tokens) AS output_tokens,
-            MAX(cache_read_tokens) AS cache_read_tokens, MAX(cache_write_tokens) AS cache_write_tokens,
-            MAX(reasoning_tokens) AS reasoning_tokens, MAX(total_tokens) AS total_tokens, MAX(cost_usd) AS cost_usd
-        FROM usage_messages WHERE date = ?1
-        GROUP BY date, source, session_id, message_key
-    ) GROUP BY date, source, provider_id, canonical_model_id`, date, time.Now().UnixMilli())
-	return err
 }
 
 // recomputeModelCosts re-derives every message cost of one model from the
@@ -943,7 +990,7 @@ func recomputeModelCosts(db *sql.DB, model string) error {
 		dates[r.date] = true
 	}
 	for date := range dates {
-		if err := rebuildDaily(tx, date); err != nil {
+		if err := usage.RebuildDaily(tx, date, time.Now().UnixMilli()); err != nil {
 			return err
 		}
 	}
@@ -962,9 +1009,9 @@ func (s *Service) Fingerprint() string {
 	h := sha256.New()
 	for _, key := range keys {
 		price := s.Catalog[key]
-		fmt.Fprintf(h, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", key,
+		fmt.Fprintf(h, "%s\t%s\t%s\t%s\t%s\t%t\t%t\t%s\t%s\n", key,
 			formatRate(price.Input), formatRate(price.Output), formatRate(price.CacheRead),
-			formatRate(price.CacheWrite), price.Tier, price.Source)
+			formatRate(price.CacheWrite), price.CacheReadSet, price.CacheWriteSet, price.Tier, price.Source)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -1039,7 +1086,7 @@ func (s *Service) Reprice(apply bool, expect string) (RepriceReport, error) {
 		return RepriceReport{}, err
 	}
 	defer db.Close()
-	backup, err := backupDatabase(db, s.UsageDB)
+	backup, err := usage.BackupDatabase(db, s.UsageDB, ".pre-reprice.")
 	if err != nil {
 		return RepriceReport{}, err
 	}
@@ -1085,7 +1132,8 @@ func (s *Service) computeReprice() (RepriceReport, error) {
 		}
 		row := ModelReprice{Model: model, Messages: messages, Tokens: tokens, CurrentCost: current}
 		if price, ok := catalog[model]; ok {
-			period := Period{Input: price.Input, Output: price.Output, CacheRead: price.CacheRead, CacheWrite: price.CacheWrite}
+			period := Period{Input: price.Input, Output: price.Output, CacheRead: price.CacheRead,
+				CacheWrite: price.CacheWrite, CacheReadSet: price.CacheReadSet, CacheWriteSet: price.CacheWriteSet}
 			row.NewCost = period.Cost(provider.TokenBreakdown{Input: input, Output: output, CacheRead: cacheRead, CacheWrite: cacheWrite, Reasoning: reasoning})
 			row.Tier, row.Source = price.Tier, price.Source
 			row.InputRate, row.OutputRate, row.CacheReadRate, row.CacheWriteRate = price.Input, price.Output, price.CacheRead, price.CacheWrite
@@ -1114,9 +1162,11 @@ func (s *Service) applyReprice(db *sql.DB) error {
 	}
 	for model, price := range catalog {
 		if _, err := tx.Exec(`INSERT INTO model_price_periods
-            (model, effective_from, effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate, tier, source)
-            VALUES (?1, '0000-01-01', NULL, ?2, ?3, ?4, ?5, ?6, ?7)`,
-			model, price.Input, price.Output, price.CacheRead, price.CacheWrite, price.Tier, price.Source); err != nil {
+            (model, effective_from, effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate,
+             cache_read_set, cache_write_set, tier, source)
+            VALUES (?1, '0000-01-01', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+			model, price.Input, price.Output, price.CacheRead, price.CacheWrite,
+			boolInt(price.CacheReadSet), boolInt(price.CacheWriteSet), price.Tier, price.Source); err != nil {
 			return err
 		}
 	}
@@ -1146,7 +1196,8 @@ func (s *Service) applyReprice(db *sql.DB) error {
 		cost := 0.0
 		unpriced := 1
 		if ok {
-			period := Period{Input: price.Input, Output: price.Output, CacheRead: price.CacheRead, CacheWrite: price.CacheWrite}
+			period := Period{Input: price.Input, Output: price.Output, CacheRead: price.CacheRead,
+				CacheWrite: price.CacheWrite, CacheReadSet: price.CacheReadSet, CacheWriteSet: price.CacheWriteSet}
 			cost = period.Cost(provider.TokenBreakdown{Input: r.input, Output: r.output, CacheRead: r.cr, CacheWrite: r.cw, Reasoning: r.reasoning})
 			unpriced = 0
 		}
@@ -1156,7 +1207,7 @@ func (s *Service) applyReprice(db *sql.DB) error {
 		dates[r.date] = true
 	}
 	for date := range dates {
-		if err := rebuildDaily(tx, date); err != nil {
+		if err := usage.RebuildDaily(tx, date, time.Now().UnixMilli()); err != nil {
 			return err
 		}
 	}
@@ -1165,23 +1216,4 @@ func (s *Service) applyReprice(db *sql.DB) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-func backupDatabase(db *sql.DB, usagePath string) (string, error) {
-	stamp := time.Now().Format("20060102-150405")
-	base := fmt.Sprintf("%s.pre-reprice.%s.bak", usagePath, stamp)
-	target := base
-	for i := 1; ; i++ {
-		if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		target = fmt.Sprintf("%s.%d", base, i)
-	}
-	if _, err := db.Exec("VACUUM INTO '" + strings.ReplaceAll(target, "'", "''") + "'"); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(target, 0o600); err != nil {
-		return "", err
-	}
-	return target, nil
 }

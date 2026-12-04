@@ -5,8 +5,8 @@ Pricing turns token facts into estimated cost. Binding behavior is in
 
 ## Catalog
 
-`internal/pricing` fetches models.dev and LiteLLM, indexes every model by exact
-raw id and by the canonical/pricing key, and selects one entry per model:
+`internal/pricing` fetches models.dev and LiteLLM, indexes every model by its
+canonical id, and selects one entry per model:
 
 1. an official provider in the global catalog;
 2. an official regional provider;
@@ -14,7 +14,8 @@ raw id and by the canonical/pricing key, and selects one entry per model:
 
 Entries whose rates disagree within the same provider are skipped; an all-zero
 entry never prices. The selected catalog and its fetch time are cached as
-`pricing-cache.json`; the 0.6.x `pricing.json` is ignored.
+`pricing-cache.json` (written atomically); the 0.6.x `pricing.json` is
+ignored. A published cache rate of `0` is a real price and is preserved.
 
 ## Periods and cost
 

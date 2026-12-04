@@ -16,9 +16,8 @@ import (
 
 const canonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
 
-// One cached report can hold every day and model in its range, so keep the
-// number small; the phone asks for a handful of ranges, not dozens.
-const reportCacheEntries = 16
+const reportCacheEntries = 64
+const maxReportSpanDays = 1826
 
 // Agents are TokenPulse's names; the HTTP API maps antigravity to agy.
 var AllAgents = []string{"claude", "codex", "copilot", "gemini", "opencode", "pi", "antigravity"}
@@ -130,9 +129,15 @@ type Service struct {
 	DBPath string
 	Now    func() time.Time
 
-	mu    sync.Mutex
-	cache map[string]cacheEntry
-	order []string
+	dbOnce          sync.Once
+	db              *sql.DB
+	dbErr           error
+	mu              sync.Mutex
+	cache           map[string]cacheEntry
+	order           []string
+	scanTime        int64
+	scannedAtLoaded bool
+	firstDays       map[string]*string
 }
 
 type cacheEntry struct {
@@ -140,11 +145,30 @@ type cacheEntry struct {
 }
 
 func NewService(dbPath string) *Service {
-	return &Service{DBPath: dbPath, Now: time.Now, cache: map[string]cacheEntry{}}
+	return &Service{
+		DBPath: dbPath, Now: time.Now, cache: map[string]cacheEntry{}, firstDays: map[string]*string{},
+	}
 }
 
 func (s *Service) open() (*sql.DB, error) {
-	return sql.Open("sqlite", "file:"+s.DBPath+"?mode=ro&_pragma=busy_timeout(5000)")
+	s.dbOnce.Do(func() {
+		s.db, s.dbErr = sql.Open("sqlite", "file:"+s.DBPath+"?mode=ro&_pragma=busy_timeout(5000)")
+		if s.dbErr == nil {
+			s.db.SetMaxOpenConns(4)
+		}
+	})
+	return s.db, s.dbErr
+}
+
+// Close releases the shared read handle.
+func (s *Service) Close() error {
+	s.mu.Lock()
+	db := s.db
+	s.mu.Unlock()
+	if db == nil {
+		return nil
+	}
+	return db.Close()
 }
 
 // Clear drops every cached report; a scan, reprice or rebuild calls it.
@@ -153,13 +177,24 @@ func (s *Service) Clear() {
 	defer s.mu.Unlock()
 	s.cache = map[string]cacheEntry{}
 	s.order = nil
+	s.scannedAtLoaded = false
+	s.firstDays = map[string]*string{}
 }
 
 func (s *Service) cacheGet(key string) (any, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.cache[key]
-	return entry.value, ok
+	if !ok {
+		return nil, false
+	}
+	for i, existing := range s.order {
+		if existing == key {
+			s.order = append(append(s.order[:i], s.order[i+1:]...), key)
+			break
+		}
+	}
+	return entry.value, true
 }
 
 func (s *Service) cachePut(key string, value any) {
@@ -177,13 +212,49 @@ func (s *Service) cachePut(key string, value any) {
 	s.cache[key] = cacheEntry{value}
 }
 
+// metadata returns the in-memory scan time and first day, loading them once
+// per invalidation so cache hits never open SQLite.
+func (s *Service) metadata(agents []string) (int64, *string, error) {
+	key := strings.Join(agents, ",")
+	s.mu.Lock()
+	if s.scannedAtLoaded {
+		if first, ok := s.firstDays[key]; ok {
+			scannedAt := s.scanTime
+			s.mu.Unlock()
+			return scannedAt, first, nil
+		}
+	}
+	s.mu.Unlock()
+	db, err := s.open()
+	if err != nil {
+		return 0, nil, err
+	}
+	scannedAt := s.scannedAtFrom(db)
+	first := s.firstDay(db, agents)
+	s.mu.Lock()
+	s.scanTime = scannedAt
+	s.scannedAtLoaded = true
+	s.firstDays[key] = first
+	s.mu.Unlock()
+	return scannedAt, first, nil
+}
+
+func (s *Service) scannedAtFrom(db *sql.DB) int64 {
+	var value string
+	if err := db.QueryRow("SELECT value FROM app_state WHERE key = 'scanned_at'").Scan(&value); err != nil {
+		return 0
+	}
+	var ms int64
+	_, _ = fmt.Sscan(value, &ms)
+	return ms
+}
+
 // ScannedAtValue returns the recorded last-scan time.
 func (s *Service) ScannedAtValue() (int64, error) {
 	db, err := s.open()
 	if err != nil {
 		return 0, err
 	}
-	defer db.Close()
 	var value string
 	if err := db.QueryRow("SELECT value FROM app_state WHERE key = 'scanned_at'").Scan(&value); err != nil {
 		return 0, nil
@@ -198,14 +269,7 @@ func (s *Service) scannedAt() int64 {
 	if err != nil {
 		return 0
 	}
-	defer db.Close()
-	var value string
-	if err := db.QueryRow("SELECT value FROM app_state WHERE key = 'scanned_at'").Scan(&value); err != nil {
-		return 0
-	}
-	var ms int64
-	_, _ = fmt.Sscan(value, &ms)
-	return ms
+	return s.scannedAtFrom(db)
 }
 
 // SetScannedAt records a completed scan.
@@ -238,7 +302,7 @@ func normalizeAgents(agents []string) ([]string, error) {
 }
 
 func (s *Service) firstDay(db *sql.DB, agents []string) *string {
-	query := "SELECT MIN(date) FROM usage_messages WHERE 1=1"
+	query := "SELECT MIN(date) FROM daily_model_usage WHERE 1=1"
 	args := []any{}
 	query, args = appendAgentFilter(query, args, agents)
 	var value sql.NullString
@@ -276,10 +340,9 @@ func parseDate(value string) (time.Time, error) {
 
 func formatDate(t time.Time) string { return t.Format("2006-01-02") }
 
-func (s *Service) resolveRange(db *sql.DB, params Params, agents []string) (time.Time, time.Time, *string, error) {
+func (s *Service) resolveRange(params Params, first *string) (time.Time, time.Time, error) {
 	now := s.Now().In(time.Local)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
-	first := s.firstDay(db, agents)
 	var from, to time.Time
 	switch params.Preset {
 	case "", "today":
@@ -303,12 +366,12 @@ func (s *Service) resolveRange(db *sql.DB, params Params, agents []string) (time
 		from = today
 		if params.To != "" {
 			if to, err = parseDate(params.To); err != nil {
-				return time.Time{}, time.Time{}, nil, fmt.Errorf("invalid date %q", params.To)
+				return time.Time{}, time.Time{}, fmt.Errorf("invalid date %q", params.To)
 			}
 		}
 		if params.From != "" {
 			if from, err = parseDate(params.From); err != nil {
-				return time.Time{}, time.Time{}, nil, fmt.Errorf("invalid date %q", params.From)
+				return time.Time{}, time.Time{}, fmt.Errorf("invalid date %q", params.From)
 			}
 		}
 		if from.After(to) {
@@ -321,15 +384,15 @@ func (s *Service) resolveRange(db *sql.DB, params Params, agents []string) (time
 			}
 		}
 		if from.Before(lower) || from.After(today) {
-			return time.Time{}, time.Time{}, nil, fmt.Errorf("from %s is outside %s..%s", formatDate(from), formatDate(lower), formatDate(today))
+			return time.Time{}, time.Time{}, fmt.Errorf("from %s is outside %s..%s", formatDate(from), formatDate(lower), formatDate(today))
 		}
 		if to.Before(lower) || to.After(today) {
-			return time.Time{}, time.Time{}, nil, fmt.Errorf("to %s is outside %s..%s", formatDate(to), formatDate(lower), formatDate(today))
+			return time.Time{}, time.Time{}, fmt.Errorf("to %s is outside %s..%s", formatDate(to), formatDate(lower), formatDate(today))
 		}
 	default:
-		return time.Time{}, time.Time{}, nil, fmt.Errorf("unknown preset %q", params.Preset)
+		return time.Time{}, time.Time{}, fmt.Errorf("unknown preset %q", params.Preset)
 	}
-	return from, to, first, nil
+	return from, to, nil
 }
 
 // Report answers one report request.
@@ -338,23 +401,25 @@ func (s *Service) Report(params Params) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	db, err := s.open()
+	scannedAt, first, err := s.metadata(agents)
 	if err != nil {
 		return Report{}, err
 	}
-	defer db.Close()
-	from, to, first, err := s.resolveRange(db, params, agents)
+	from, to, err := s.resolveRange(params, first)
 	if err != nil {
 		return Report{}, err
 	}
-	scannedAt := s.scannedAt()
 	key := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s|%t", params.Preset, params.From, params.To,
 		strings.Join(agents, ","), scannedAt, formatDate(from), formatDate(to), params.DaysOnly)
 	if formatDate(to) == s.Now().In(time.Local).Format("2006-01-02") {
 		key += "|" + s.Now().In(time.Local).Format("15:04")
 	}
 	if cached, ok := s.cacheGet(key); ok {
-		return cached.(Report), nil
+		return cloneReport(cached.(Report)), nil
+	}
+	db, err := s.open()
+	if err != nil {
+		return Report{}, err
 	}
 
 	report := Report{
@@ -390,7 +455,32 @@ func (s *Service) Report(params Params) (Report, error) {
 		report.Comparison = comparisonFor(db, agents, from, to, first, s.Now(), params.Preset)
 	}
 	s.cachePut(key, report)
-	return report, nil
+	return cloneReport(report), nil
+}
+
+func cloneReport(report Report) Report {
+	out := report
+	if report.Comparison != nil {
+		comparison := *report.Comparison
+		out.Comparison = &comparison
+	}
+	out.Days = make([]DaySummary, len(report.Days))
+	for i, day := range report.Days {
+		out.Days[i] = day
+		if day.Companies != nil {
+			companies := make(map[string]CompanyTotals, len(day.Companies))
+			for name, totals := range day.Companies {
+				companies[name] = totals
+			}
+			out.Days[i].Companies = companies
+		}
+	}
+	out.Models = make([]ModelSummary, len(report.Models))
+	for i, model := range report.Models {
+		out.Models[i] = model
+		out.Models[i].Agents = append([]string(nil), model.Agents...)
+	}
+	return out
 }
 
 func pricesAvailable(db *sql.DB) bool {
@@ -425,60 +515,50 @@ func mondayOf(date time.Time) time.Time {
 }
 
 func totalsFor(db *sql.DB, agents []string, from, to time.Time, untilMinutes *int) (Totals, error) {
+	if untilMinutes == nil {
+		return rollupTotals(db, agents, from, to)
+	}
+	cutoff := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.Local).
+		Add(time.Duration(*untilMinutes) * time.Minute).UnixMilli()
 	query := `SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
         COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
         COUNT(*), COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
-        FROM usage_messages WHERE date >= ? AND date <= ?`
+        FROM usage_messages WHERE date >= ? AND date <= ? AND timestamp_ms <= ?`
+	args := []any{formatDate(from), formatDate(to), cutoff}
+	query, args = appendAgentFilter(query, args, agents)
+	var totals Totals
+	err := db.QueryRow(query, args...).Scan(&totals.Cost, &totals.Tokens, &totals.Input, &totals.Output,
+		&totals.CacheRead, &totals.CacheWrite, &totals.Messages, &totals.Sessions)
+	return totals, err
+}
+
+func rollupTotals(db *sql.DB, agents []string, from, to time.Time) (Totals, error) {
+	query := `SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
+        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+        COALESCE(SUM(message_count),0)
+        FROM daily_model_usage WHERE date >= ? AND date <= ?`
 	args := []any{formatDate(from), formatDate(to)}
 	query, args = appendAgentFilter(query, args, agents)
 	var totals Totals
 	if err := db.QueryRow(query, args...).Scan(&totals.Cost, &totals.Tokens, &totals.Input, &totals.Output,
-		&totals.CacheRead, &totals.CacheWrite, &totals.Messages, &totals.Sessions); err != nil {
+		&totals.CacheRead, &totals.CacheWrite, &totals.Messages); err != nil {
 		return Totals{}, err
 	}
-	if untilMinutes == nil {
-		return totals, nil
-	}
-	rows, err := db.Query("SELECT timestamp_ms, cost_usd, total_tokens, input_tokens, output_tokens, "+
-		"cache_read_tokens, cache_write_tokens, session_id, "+canonicalSourceSQL+" FROM usage_messages WHERE date >= ? AND date <= ?"+func() string {
-		filter, _ := sourceFilter(agents)
-		return filter
-	}(), append(args, []any{}...)...)
-	if err != nil {
+	sessionQuery := `SELECT COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+        FROM daily_session_usage WHERE date >= ? AND date <= ?`
+	sessionArgs := []any{formatDate(from), formatDate(to)}
+	sessionQuery, sessionArgs = appendAgentFilter(sessionQuery, sessionArgs, agents)
+	if err := db.QueryRow(sessionQuery, sessionArgs...).Scan(&totals.Sessions); err != nil {
 		return Totals{}, err
 	}
-	defer rows.Close()
-	totals = Totals{}
-	sessions := map[string]bool{}
-	for rows.Next() {
-		var ts, tokens, input, output, cacheRead, cacheWrite int64
-		var cost float64
-		var session, source string
-		if err := rows.Scan(&ts, &cost, &tokens, &input, &output, &cacheRead, &cacheWrite, &session, &source); err != nil {
-			return Totals{}, err
-		}
-		local := time.UnixMilli(ts).Local()
-		if local.Hour()*60+local.Minute() > *untilMinutes {
-			continue
-		}
-		totals.Cost += cost
-		totals.Tokens += tokens
-		totals.Input += input
-		totals.Output += output
-		totals.CacheRead += cacheRead
-		totals.CacheWrite += cacheWrite
-		totals.Messages++
-		sessions[source+"::"+session] = true
-	}
-	totals.Sessions = int64(len(sessions))
-	return totals, rows.Err()
+	return totals, nil
 }
 
 func daysFor(db *sql.DB, agents []string, from, to time.Time) ([]DaySummary, error) {
 	query := `SELECT date, COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
         COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-        COUNT(*), COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
-        FROM usage_messages WHERE date >= ? AND date <= ?`
+        COALESCE(SUM(message_count),0)
+        FROM daily_model_usage WHERE date >= ? AND date <= ?`
 	args := []any{formatDate(from), formatDate(to)}
 	query, args = appendAgentFilter(query, args, agents)
 	query += " GROUP BY date ORDER BY date DESC"
@@ -488,23 +568,48 @@ func daysFor(db *sql.DB, agents []string, from, to time.Time) ([]DaySummary, err
 	}
 	defer rows.Close()
 	out := []DaySummary{}
+	index := map[string]int{}
 	for rows.Next() {
 		var day DaySummary
 		if err := rows.Scan(&day.Date, &day.Cost, &day.Tokens, &day.Input, &day.Output, &day.CacheRead,
-			&day.CacheWrite, &day.Messages, &day.Sessions); err != nil {
+			&day.CacheWrite, &day.Messages); err != nil {
 			return nil, err
 		}
+		index[day.Date] = len(out)
 		out = append(out, day)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sessionQuery := `SELECT date, COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+        FROM daily_session_usage WHERE date >= ? AND date <= ?`
+	sessionArgs := []any{formatDate(from), formatDate(to)}
+	sessionQuery, sessionArgs = appendAgentFilter(sessionQuery, sessionArgs, agents)
+	sessionQuery += " GROUP BY date"
+	sessionRows, err := db.Query(sessionQuery, sessionArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer sessionRows.Close()
+	for sessionRows.Next() {
+		var date string
+		var sessions int64
+		if err := sessionRows.Scan(&date, &sessions); err != nil {
+			return nil, err
+		}
+		if i, ok := index[date]; ok {
+			out[i].Sessions = sessions
+		}
+	}
+	return out, sessionRows.Err()
 }
 
 func dayCompaniesFor(db *sql.DB, agents []string, from, to time.Time) (map[string]map[string]CompanyTotals, error) {
-	query := `SELECT date, canonical_model_id, COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0)
-        FROM usage_messages WHERE date >= ? AND date <= ?`
+	query := `SELECT date, model_id, COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0)
+        FROM daily_model_usage WHERE date >= ? AND date <= ?`
 	args := []any{formatDate(from), formatDate(to)}
 	query, args = appendAgentFilter(query, args, agents)
-	query += " GROUP BY date, canonical_model_id"
+	query += " GROUP BY date, model_id"
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -534,36 +639,89 @@ func dayCompaniesFor(db *sql.DB, agents []string, from, to time.Time) (map[strin
 }
 
 func modelsFor(db *sql.DB, agents []string, from, to time.Time) ([]ModelSummary, error) {
-	query := `SELECT canonical_model_id, COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0),
+	query := `SELECT model_id, COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0),
         COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
-        COALESCE(SUM(cache_write_tokens),0), COUNT(*), COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id),
-        MAX(date), MAX(CASE WHEN unpriced = 1 THEN 1 ELSE 0 END),
-        GROUP_CONCAT(DISTINCT ` + canonicalSourceSQL + `)
-        FROM usage_messages WHERE date >= ? AND date <= ?`
+        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(message_count),0), MAX(date),
+        GROUP_CONCAT(DISTINCT source)
+        FROM daily_model_usage WHERE date >= ? AND date <= ?`
 	args := []any{formatDate(from), formatDate(to)}
 	query, args = appendAgentFilter(query, args, agents)
-	query += " GROUP BY canonical_model_id ORDER BY SUM(total_tokens) DESC, canonical_model_id ASC"
+	query += " GROUP BY model_id ORDER BY SUM(total_tokens) DESC, model_id ASC"
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []ModelSummary{}
+	index := map[string]int{}
 	for rows.Next() {
 		var model ModelSummary
-		var unpriced int
 		var agentList string
 		if err := rows.Scan(&model.Model, &model.Cost, &model.Tokens, &model.Input, &model.Output,
-			&model.CacheRead, &model.CacheWrite, &model.Messages, &model.Sessions, &model.LastUsed,
-			&unpriced, &agentList); err != nil {
+			&model.CacheRead, &model.CacheWrite, &model.Messages, &model.LastUsed, &agentList); err != nil {
 			return nil, err
 		}
 		model.Company = modelid.DetectProviderFromModel(model.Model)
-		model.Unpriced = unpriced == 1
 		model.Agents = splitAgents(agentList)
+		index[model.Model] = len(out)
 		out = append(out, model)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := fillModelSessions(db, agents, from, to, out, index); err != nil {
+		return nil, err
+	}
+	if err := fillModelUnpriced(db, agents, from, to, out, index); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func fillModelSessions(db *sql.DB, agents []string, from, to time.Time, models []ModelSummary, index map[string]int) error {
+	query := `SELECT model_id, COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+        FROM daily_session_usage WHERE date >= ? AND date <= ?`
+	args := []any{formatDate(from), formatDate(to)}
+	query, args = appendAgentFilter(query, args, agents)
+	query += " GROUP BY model_id"
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var model string
+		var sessions int64
+		if err := rows.Scan(&model, &sessions); err != nil {
+			return err
+		}
+		if i, ok := index[model]; ok {
+			models[i].Sessions = sessions
+		}
+	}
+	return rows.Err()
+}
+
+func fillModelUnpriced(db *sql.DB, agents []string, from, to time.Time, models []ModelSummary, index map[string]int) error {
+	query := `SELECT DISTINCT canonical_model_id FROM usage_messages
+        WHERE date >= ? AND date <= ? AND unpriced = 1`
+	args := []any{formatDate(from), formatDate(to)}
+	query, args = appendAgentFilter(query, args, agents)
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var model string
+		if err := rows.Scan(&model); err != nil {
+			return err
+		}
+		if i, ok := index[model]; ok {
+			models[i].Unpriced = true
+		}
+	}
+	return rows.Err()
 }
 
 func splitAgents(value string) []string {
@@ -641,20 +799,19 @@ func (s *Service) Day(date string, agents []string) (DayDetail, error) {
 	if err != nil {
 		return DayDetail{}, err
 	}
-	defer db.Close()
 	detail := DayDetail{Date: date}
-	detail.Totals, err = totalsFor(db, agents, day, day, nil)
+	detail.Totals, err = rollupTotals(db, agents, day, day)
 	if err != nil {
 		return DayDetail{}, err
 	}
-	query := `SELECT ` + canonicalSourceSQL + ` AS agent, canonical_model_id,
+	query := `SELECT ` + canonicalSourceSQL + ` AS agent, model_id,
         COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
         COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-        COUNT(*), COUNT(DISTINCT session_id)
-        FROM usage_messages WHERE date = ?`
+        COALESCE(SUM(message_count),0)
+        FROM daily_model_usage WHERE date = ?`
 	args := []any{date}
 	query, args = appendAgentFilter(query, args, agents)
-	query += " GROUP BY agent, canonical_model_id ORDER BY SUM(total_tokens) DESC"
+	query += " GROUP BY agent, model_id ORDER BY SUM(total_tokens) DESC"
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return DayDetail{}, err
@@ -665,7 +822,7 @@ func (s *Service) Day(date string, agents []string) (DayDetail, error) {
 		var agent, model string
 		var totals Totals
 		if err := rows.Scan(&agent, &model, &totals.Cost, &totals.Tokens, &totals.Input, &totals.Output,
-			&totals.CacheRead, &totals.CacheWrite, &totals.Messages, &totals.Sessions); err != nil {
+			&totals.CacheRead, &totals.CacheWrite, &totals.Messages); err != nil {
 			return DayDetail{}, err
 		}
 		index, ok := agentIndex[agent]
@@ -681,7 +838,6 @@ func (s *Service) Day(date string, agents []string) (DayDetail, error) {
 		detail.Agents[index].Totals.CacheRead += totals.CacheRead
 		detail.Agents[index].Totals.CacheWrite += totals.CacheWrite
 		detail.Agents[index].Totals.Messages += totals.Messages
-		detail.Agents[index].Totals.Sessions += totals.Sessions
 		detail.Agents[index].Models = append(detail.Agents[index].Models, DayModel{
 			Model: model, Company: modelid.DetectProviderFromModel(model), Totals: totals,
 		})
@@ -689,31 +845,44 @@ func (s *Service) Day(date string, agents []string) (DayDetail, error) {
 	if err := rows.Err(); err != nil {
 		return DayDetail{}, err
 	}
-	sessionQuery := `SELECT ` + canonicalSourceSQL + ` AS agent, COUNT(DISTINCT session_id)
-        FROM usage_messages WHERE date = ?`
+	agentSessions := map[string]map[string]bool{}
+	modelSessions := map[[2]string]map[string]bool{}
+	sessionQuery := `SELECT ` + canonicalSourceSQL + ` AS agent, model_id, session_id
+        FROM daily_session_usage WHERE date = ?`
 	sessionArgs := []any{date}
 	sessionQuery, sessionArgs = appendAgentFilter(sessionQuery, sessionArgs, agents)
-	sessionQuery += " GROUP BY 1"
 	sessionRows, err := db.Query(sessionQuery, sessionArgs...)
 	if err != nil {
 		return DayDetail{}, err
 	}
 	for sessionRows.Next() {
-		var agent string
-		var sessions int64
-		if err := sessionRows.Scan(&agent, &sessions); err != nil {
+		var agent, model, session string
+		if err := sessionRows.Scan(&agent, &model, &session); err != nil {
 			sessionRows.Close()
 			return DayDetail{}, err
 		}
-		if index, ok := agentIndex[agent]; ok {
-			detail.Agents[index].Totals.Sessions = sessions
+		if agentSessions[agent] == nil {
+			agentSessions[agent] = map[string]bool{}
 		}
+		agentSessions[agent][session] = true
+		key := [2]string{agent, model}
+		if modelSessions[key] == nil {
+			modelSessions[key] = map[string]bool{}
+		}
+		modelSessions[key][session] = true
 	}
 	if err := sessionRows.Err(); err != nil {
 		sessionRows.Close()
 		return DayDetail{}, err
 	}
 	sessionRows.Close()
+	for agent, index := range agentIndex {
+		detail.Agents[index].Totals.Sessions = int64(len(agentSessions[agent]))
+		for i := range detail.Agents[index].Models {
+			key := [2]string{agent, detail.Agents[index].Models[i].Model}
+			detail.Agents[index].Models[i].Totals.Sessions = int64(len(modelSessions[key]))
+		}
+	}
 	sort.SliceStable(detail.Agents, func(i, j int) bool { return detail.Agents[i].Totals.Tokens > detail.Agents[j].Totals.Tokens })
 	return detail, nil
 }
@@ -735,26 +904,28 @@ func (s *Service) Model(model, from, to string, agents []string) (ModelDetail, e
 	if fromDate.After(toDate) {
 		fromDate, toDate = toDate, fromDate
 	}
+	if daysInclusive(fromDate, toDate) > maxReportSpanDays {
+		return ModelDetail{}, fmt.Errorf("date span exceeds %d days", maxReportSpanDays)
+	}
 	canonical := modelid.Canonical(model)
 	db, err := s.open()
 	if err != nil {
 		return ModelDetail{}, err
 	}
-	defer db.Close()
 	detail := ModelDetail{Model: canonical, Company: modelid.DetectProviderFromModel(canonical)}
 	detail.Totals, err = totalsForModel(db, agents, canonical, fromDate, toDate)
 	if err != nil {
 		return ModelDetail{}, err
 	}
-	query := `SELECT MAX(date) FROM usage_messages WHERE canonical_model_id = ? AND date >= ? AND date <= ?`
+	query := `SELECT MAX(date) FROM daily_model_usage WHERE model_id = ? AND date >= ? AND date <= ?`
 	args := []any{canonical, formatDate(fromDate), formatDate(toDate)}
 	query, args = appendAgentFilter(query, args, agents)
 	_ = db.QueryRow(query, args...).Scan(&detail.LastUsed)
 
 	agentQuery := `SELECT ` + canonicalSourceSQL + `, COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0),
         COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
-        COALESCE(SUM(cache_write_tokens),0), COUNT(*), COUNT(DISTINCT session_id)
-        FROM usage_messages WHERE canonical_model_id = ? AND date >= ? AND date <= ?`
+        COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(message_count),0)
+        FROM daily_model_usage WHERE model_id = ? AND date >= ? AND date <= ?`
 	agentArgs := []any{canonical, formatDate(fromDate), formatDate(toDate)}
 	agentQuery, agentArgs = appendAgentFilter(agentQuery, agentArgs, agents)
 	agentQuery += " GROUP BY 1 ORDER BY SUM(total_tokens) DESC"
@@ -765,17 +936,49 @@ func (s *Service) Model(model, from, to string, agents []string) (ModelDetail, e
 	for rows.Next() {
 		var entry AgentTotals
 		if err := rows.Scan(&entry.Agent, &entry.Cost, &entry.Tokens, &entry.Input, &entry.Output,
-			&entry.CacheRead, &entry.CacheWrite, &entry.Messages, &entry.Sessions); err != nil {
+			&entry.CacheRead, &entry.CacheWrite, &entry.Messages); err != nil {
 			rows.Close()
 			return ModelDetail{}, err
 		}
 		detail.Agents = append(detail.Agents, entry)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return ModelDetail{}, err
+	}
 	rows.Close()
+
+	sessionQuery := `SELECT ` + canonicalSourceSQL + `, COUNT(DISTINCT session_id)
+        FROM daily_session_usage WHERE model_id = ? AND date >= ? AND date <= ?`
+	sessionArgs := []any{canonical, formatDate(fromDate), formatDate(toDate)}
+	sessionQuery, sessionArgs = appendAgentFilter(sessionQuery, sessionArgs, agents)
+	sessionQuery += " GROUP BY 1"
+	sessionRows, err := db.Query(sessionQuery, sessionArgs...)
+	if err != nil {
+		return ModelDetail{}, err
+	}
+	sessions := map[string]int64{}
+	for sessionRows.Next() {
+		var agent string
+		var count int64
+		if err := sessionRows.Scan(&agent, &count); err != nil {
+			sessionRows.Close()
+			return ModelDetail{}, err
+		}
+		sessions[agent] = count
+	}
+	if err := sessionRows.Err(); err != nil {
+		sessionRows.Close()
+		return ModelDetail{}, err
+	}
+	sessionRows.Close()
+	for i := range detail.Agents {
+		detail.Agents[i].Sessions = sessions[detail.Agents[i].Agent]
+	}
 
 	perDay := map[string]ModelPerDay{}
 	dayQuery := `SELECT date, COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0)
-        FROM usage_messages WHERE canonical_model_id = ? AND date >= ? AND date <= ?`
+        FROM daily_model_usage WHERE model_id = ? AND date >= ? AND date <= ?`
 	dayArgs := []any{canonical, formatDate(fromDate), formatDate(toDate)}
 	dayQuery, dayArgs = appendAgentFilter(dayQuery, dayArgs, agents)
 	dayQuery += " GROUP BY date"
@@ -790,6 +993,10 @@ func (s *Service) Model(model, from, to string, agents []string) (ModelDetail, e
 			return ModelDetail{}, err
 		}
 		perDay[entry.Date] = entry
+	}
+	if err := dayRows.Err(); err != nil {
+		dayRows.Close()
+		return ModelDetail{}, err
 	}
 	dayRows.Close()
 	for date := fromDate; !date.After(toDate); date = date.AddDate(0, 0, 1) {
@@ -806,12 +1013,19 @@ func (s *Service) Model(model, from, to string, agents []string) (ModelDetail, e
 func totalsForModel(db *sql.DB, agents []string, model string, from, to time.Time) (Totals, error) {
 	query := `SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
         COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-        COUNT(*), COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
-        FROM usage_messages WHERE canonical_model_id = ? AND date >= ? AND date <= ?`
+        COALESCE(SUM(message_count),0)
+        FROM daily_model_usage WHERE model_id = ? AND date >= ? AND date <= ?`
 	args := []any{model, formatDate(from), formatDate(to)}
 	query, args = appendAgentFilter(query, args, agents)
 	var totals Totals
-	err := db.QueryRow(query, args...).Scan(&totals.Cost, &totals.Tokens, &totals.Input, &totals.Output,
-		&totals.CacheRead, &totals.CacheWrite, &totals.Messages, &totals.Sessions)
+	if err := db.QueryRow(query, args...).Scan(&totals.Cost, &totals.Tokens, &totals.Input, &totals.Output,
+		&totals.CacheRead, &totals.CacheWrite, &totals.Messages); err != nil {
+		return Totals{}, err
+	}
+	sessionQuery := `SELECT COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+        FROM daily_session_usage WHERE model_id = ? AND date >= ? AND date <= ?`
+	sessionArgs := []any{model, formatDate(from), formatDate(to)}
+	sessionQuery, sessionArgs = appendAgentFilter(sessionQuery, sessionArgs, agents)
+	err := db.QueryRow(sessionQuery, sessionArgs...).Scan(&totals.Sessions)
 	return totals, err
 }

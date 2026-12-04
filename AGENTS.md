@@ -44,8 +44,8 @@
 - CI format failures must be checked at the workflow/toolchain level, not just
   with local `gofmt`. In particular, verify `.github/workflows/*.yml`
   bootstraps a real Go toolchain and that formatting checks `gofmt -l .`.
-- Run `go vet ./...` and `go test ./...`; the web app is built with Node before
-  the binary so the embedded assets are current.
+- Run `gofmt -l .`, `go vet ./...` and `go test -race ./...`; the web app is
+  built with Node before the binary so the embedded assets are current.
 ## Architecture
 - **Remote**: `tokenpulse serve` in `internal/remote` owns scanning and quota
   refreshes, serves the HTTP API, the local Unix socket and the embedded Solid +

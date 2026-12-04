@@ -17,9 +17,13 @@ const copilotParserVersion = "copilot-v3"
 const copilotEventName = "gen_ai.client.inference.operation.details"
 
 // CopilotParser reads Copilot OTEL event logs and session-state event logs.
-type CopilotParser struct{}
+type CopilotParser struct {
+	cursors FileCursorStore
+}
 
 func NewCopilotParser() *CopilotParser { return &CopilotParser{} }
+
+func (p *CopilotParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *CopilotParser) Name() string                     { return "copilot" }
 func (p *CopilotParser) ParserVersion() string            { return copilotParserVersion }
@@ -41,7 +45,14 @@ func (p *CopilotParser) Parse(since *time.Time) ([]provider.UnifiedMessage, erro
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
+		var cursors []FileCursor
+		if since != nil {
+			files, cursors = FilterChangedFiles(p.cursors, copilotParserVersion, files)
+		} else {
+			cursors = FileCursorsFor(files, copilotParserVersion)
+		}
 		all = append(all, ParseFilesParallel(files, p.parseFile)...)
+		SaveParsedFileCursors(p.cursors, cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil
@@ -237,8 +248,14 @@ func parseSessionShutdown(value map[string]any, sessionID string) ([]provider.Un
 	if metrics == nil {
 		return nil, false
 	}
+	modelIDs := make([]string, 0, len(metrics))
+	for modelID := range metrics {
+		modelIDs = append(modelIDs, modelID)
+	}
+	sort.Strings(modelIDs)
 	var messages []provider.UnifiedMessage
-	for modelID, raw := range metrics {
+	for _, modelID := range modelIDs {
+		raw := metrics[modelID]
 		metric, _ := raw.(map[string]any)
 		if metric == nil {
 			continue
@@ -259,7 +276,7 @@ func parseSessionShutdown(value map[string]any, sessionID string) ([]provider.Un
 		if totalInput == 0 && output == 0 && cacheRead == 0 && cacheWrite == 0 {
 			continue
 		}
-		effectiveInput := totalInput - max64(cacheRead, 0) - max64(cacheWrite, 0)
+		effectiveInput := totalInput - max(cacheRead, 0) - max(cacheWrite, 0)
 		if effectiveInput < 0 {
 			effectiveInput = 0
 		}
@@ -267,9 +284,9 @@ func parseSessionShutdown(value map[string]any, sessionID string) ([]provider.Un
 		for idx := 0; idx < requestCount; idx++ {
 			tokens := provider.TokenBreakdown{
 				Input:      distributeInt64(effectiveInput, requestCount, idx),
-				Output:     distributeInt64(max64(output, 0), requestCount, idx),
-				CacheRead:  distributeInt64(max64(cacheRead, 0), requestCount, idx),
-				CacheWrite: distributeInt64(max64(cacheWrite, 0), requestCount, idx),
+				Output:     distributeInt64(max(output, 0), requestCount, idx),
+				CacheRead:  distributeInt64(max(cacheRead, 0), requestCount, idx),
+				CacheWrite: distributeInt64(max(cacheWrite, 0), requestCount, idx),
 			}
 			key := "copilot-session:" + sessionID + ":" + modelID + ":" + itoaInt(idx)
 			msg := provider.NewMessage("copilot", modelID, providerID, sessionID, key, timestamp+int64(idx), tokens)
@@ -330,29 +347,29 @@ func parseOtelEvent(value map[string]any, seen map[string]bool, prevInput map[[2
 	cacheKey := [2]string{sessionID, modelID}
 	var effectiveInput, cacheRead, cacheWrite int64
 	if read, ok := usageInt(attrs, "gen_ai.usage.cache_read.input_tokens"); ok {
-		cacheRead = max64(read, 0)
+		cacheRead = max(read, 0)
 		cacheWrite, _ = usageInt(attrs, "gen_ai.usage.cache_creation.input_tokens")
-		cacheWrite = max64(cacheWrite, 0)
-		effectiveInput = max64(totalInput-max64(cacheRead, 0)-max64(cacheWrite, 0), 0)
+		cacheWrite = max(cacheWrite, 0)
+		effectiveInput = max(totalInput-max(cacheRead, 0)-max(cacheWrite, 0), 0)
 	} else if _, ok := usageInt(attrs, "gen_ai.usage.cache_creation.input_tokens"); ok {
 		cacheWrite, _ = usageInt(attrs, "gen_ai.usage.cache_creation.input_tokens")
-		cacheWrite = max64(cacheWrite, 0)
-		effectiveInput = max64(totalInput-cacheWrite, 0)
+		cacheWrite = max(cacheWrite, 0)
+		effectiveInput = max(totalInput-cacheWrite, 0)
 	} else {
-		effectiveInput = max64(totalInput, 0)
+		effectiveInput = max(totalInput, 0)
 		if prev, ok := prevInput[cacheKey]; ok && totalInput >= prev {
 			cacheRead = prev
 			effectiveInput = totalInput - prev
 		}
 		prevInput[cacheKey] = totalInput
-		effectiveInput = max64(effectiveInput, 0)
-		cacheRead = max64(cacheRead, 0)
+		effectiveInput = max(effectiveInput, 0)
+		cacheRead = max(cacheRead, 0)
 	}
 
 	if effectiveInput == 0 && output == 0 && cacheRead == 0 && cacheWrite == 0 {
 		return provider.UnifiedMessage{}, false
 	}
-	tokens := provider.TokenBreakdown{Input: effectiveInput, Output: max64(output, 0), CacheRead: cacheRead, CacheWrite: cacheWrite}
+	tokens := provider.TokenBreakdown{Input: effectiveInput, Output: max(output, 0), CacheRead: cacheRead, CacheWrite: cacheWrite}
 	key := ""
 	if responseID != "" {
 		key = "copilot:" + responseID
@@ -390,7 +407,12 @@ func parseAgentSessionEvent(value map[string]any, sessionID, modelID string) (pr
 	}
 	messageID, _ := data["messageId"].(string)
 	interactionID, _ := data["interactionId"].(string)
-	key := "copilot-agent:" + interactionID + ":" + messageID
+	key := ""
+	if interactionID != "" || messageID != "" {
+		key = "copilot-agent:" + interactionID + ":" + messageID
+	} else {
+		key = "copilot-agent:" + sessionID + ":" + strconvI64(timestamp) + ":" + modelID + ":" + strconvI64(outputTokens)
+	}
 	msg := provider.NewMessage("copilot", modelID, modelid.DetectProviderFromModel(modelID), sessionID, key, timestamp,
 		provider.TokenBreakdown{Output: outputTokens})
 	msg.ParserVersion = copilotParserVersion

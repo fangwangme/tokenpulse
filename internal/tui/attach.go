@@ -2,6 +2,9 @@ package tui
 
 import (
 	"errors"
+	"log"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/fangwangme/tokenpulse/internal/remote"
@@ -26,7 +29,18 @@ func attachClient(opts Options) (rt.Client, error) {
 }
 
 func newInProcess(opts Options, lock *rt.Lock, initialRefresh, autoRefresh bool) (rt.Client, error) {
-	engine, err := rt.New(opts.DataDir, opts.ConfigManager, opts.Scanner, "standalone", nil)
+	var logger *log.Logger
+	if opts.Debug && opts.Scanner != nil {
+		logDir := filepath.Join(opts.DataDir, "log")
+		_ = os.MkdirAll(logDir, 0o755)
+		file, err := os.OpenFile(filepath.Join(logDir, "tokenpulse-"+time.Now().Format("2006-01-02")+".log"),
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err == nil {
+			logger = log.New(file, "", log.LstdFlags)
+			opts.Scanner.Debug = true
+		}
+	}
+	engine, err := rt.New(opts.DataDir, opts.ConfigManager, opts.Scanner, "standalone", logger)
 	if err != nil {
 		_ = lock.Release()
 		return nil, err

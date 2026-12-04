@@ -289,7 +289,7 @@ export function UsagePage() {
     if (!rep) return;
     const staleMs = scanIntervalToMs(state.usageScanInterval) + 30_000;
     if (Date.now() - rep.scannedAt > staleMs) {
-      void loadUsage();
+      void loadUsage(state.usageScanInterval === "off");
     }
   };
 
@@ -649,8 +649,7 @@ export function UsagePage() {
       });
     }
 
-    // Model rows: sorted strictly by tokens descending
-    let models = [...rep.models].sort((a, b) => b.tokens - a.tokens);
+    const models = [...rep.models].sort((a, b) => (m === "cost" ? b.cost - a.cost : b.tokens - a.tokens));
     let maxVal = 0;
     for (const mdl of models) {
       const val = m === "tokens" ? mdl.tokens : mdl.cost;

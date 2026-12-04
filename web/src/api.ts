@@ -144,7 +144,6 @@ function normalizeUsage(payload: UsageGetPayload): UsageGetPayload {
 
 export async function pair(token: string): Promise<void> {
   await api("/api/pair", { method: "POST", body: JSON.stringify({ token }) });
-  await loadState();
 }
 
 function applySettings(values: Record<string, unknown>): void {
@@ -156,7 +155,6 @@ function applySettings(values: Record<string, unknown>): void {
       : values["display.account_display"] === "plan"
         ? "plan"
         : "full";
-  state.quotaShowAccount = state.accountDisplay !== "none";
   state.usageScanInterval = secondsToScanInterval(Number(values["display.auto_refresh_secs"] ?? 900));
   state.quotaProviders = {
     claude: values["providers.claude.enabled"] !== false,

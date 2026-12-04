@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -13,10 +14,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -63,6 +66,9 @@ type Server struct {
 	stopOnce      sync.Once
 	httpServer    *http.Server
 	unixServer    *http.Server
+	logWriter     *rotatingLog
+	webOnce       sync.Once
+	webHandler    http.Handler
 }
 
 var tailscaleRetryDelays = []time.Duration{
@@ -100,14 +106,8 @@ func NewServer(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	logDir := filepath.Join(dataDir, "log")
-	_ = os.MkdirAll(logDir, 0o755)
-	logFile, _ := os.OpenFile(filepath.Join(logDir, "tokenpulse-"+time.Now().Format("2006-01-02")+".log"),
-		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	var logger *log.Logger
-	if logFile != nil {
-		logger = log.New(logFile, "", log.LstdFlags)
-	}
+	logWriter := newRotatingLog(filepath.Join(dataDir, "log"))
+	logger := log.New(logWriter, "", log.LstdFlags)
 	managedBy := opts.ManagedBy
 	if managedBy == "" {
 		managedBy = os.Getenv("TOKENPULSE_MANAGED_BY")
@@ -133,6 +133,7 @@ func NewServer(opts Options) (*Server, error) {
 		wsClients:     map[*wsClient]bool{},
 		allowShutdown: true,
 		stop:          make(chan struct{}),
+		logWriter:     logWriter,
 	}, nil
 }
 
@@ -141,6 +142,16 @@ func (s *Server) Run() error {
 	if _, err := s.State.Load(); err != nil {
 		return err
 	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		select {
+		case <-signals:
+			s.Shutdown()
+		case <-s.stop:
+		}
+	}()
 	lock, err := rt.AcquireLock(s.DataDir)
 	if err != nil {
 		return err
@@ -168,6 +179,7 @@ func (s *Server) Run() error {
 		}
 	}()
 
+	s.Runtime.WarmCache()
 	initialAccess := buildAccess(runCtx, s.Options.Port, s.Options.HTTPSPort, s.Options.NoTailscale, s.Options.LAN)
 	s.setAccess(initialAccess)
 	_ = os.WriteFile(filepath.Join(s.DataDir, "serve.url"), []byte(initialAccess.URL), 0o600)
@@ -194,7 +206,6 @@ func (s *Server) Run() error {
 	defer unsubscribe()
 	go s.forwardEvents(events)
 
-	s.Runtime.WarmCache()
 	s.Runtime.Start(rt.StartOptions{InitialRefresh: true, AutoRefresh: true})
 	defer s.Runtime.Stop()
 
@@ -425,11 +436,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, local bool) {
 			s.handlePair(w, r)
 			return
 		}
-		if !s.authenticate(r) {
+		bearer := bearerAuthorized(r, s)
+		if !bearer && !s.sessionAuthorized(r) {
 			writeError(w, http.StatusUnauthorized, "unauthenticated")
 			return
 		}
-		if stateChanging(r.Method) && !bearerAuthorized(r, s) && !s.originAccepted(r) {
+		if stateChanging(r.Method) && !bearer && !s.originAccepted(r) {
 			writeError(w, http.StatusForbidden, "origin rejected")
 			return
 		}
@@ -439,10 +451,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, local bool) {
 	s.serveWeb(w, r)
 }
 
-func (s *Server) authenticate(r *http.Request) bool {
-	if bearerAuthorized(r, s) {
-		return true
-	}
+func (s *Server) sessionAuthorized(r *http.Request) bool {
 	cookie, err := r.Cookie("tokenpulse_session")
 	if err != nil {
 		return false
@@ -580,9 +589,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.Runtime.Config.Load()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	cfg, cfgErr := s.Runtime.ConfigSnapshot()
+	if cfgErr != "" {
+		writeError(w, http.StatusInternalServerError, cfgErr)
 		return
 	}
 	writeJSON(w, cfg)
@@ -601,13 +610,13 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	cfg, _ := s.Runtime.Config.Load()
+	cfg, cfgErr := s.Runtime.ConfigSnapshot()
 	agents := append([]string(nil), report.AllAgents...)
 	if !cfg.Display.ScanAntigravity {
 		agents = remove(agents, "antigravity")
 	}
 	status := s.Runtime.Status()
-	writeJSON(w, map[string]any{
+	payload := map[string]any{
 		"version":         version.String(),
 		"scannedAt":       status.ScannedAt,
 		"fetchedAt":       status.FetchedAt,
@@ -615,7 +624,21 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"agents":          apiAgentNames(agents),
 		"settings":        currentSettings(cfg),
 		"keeperEngine":    cfg.Keeper.Enabled,
-	})
+	}
+	health, _ := s.Runtime.Scanner.Store.SourceHealth()
+	errs := map[string]string{}
+	for source, entry := range health {
+		if entry.Error != "" {
+			errs[source] = entry.Error
+		}
+	}
+	if len(errs) > 0 {
+		payload["scanErrors"] = errs
+	}
+	if cfgErr != "" {
+		payload["configError"] = cfgErr
+	}
+	writeJSON(w, payload)
 }
 
 func apiAgentName(name string) string {
@@ -730,11 +753,18 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleQuota(w http.ResponseWriter, r *http.Request) {
 	view := s.Runtime.Quota()
+	cfg, _ := s.Runtime.ConfigSnapshot()
 	for i := range view.Providers {
 		view.Providers[i].Provider = apiAgentName(view.Providers[i].Provider)
 		if view.Providers[i].Snapshot != nil {
 			copy := *view.Providers[i].Snapshot
 			copy.Provider = apiAgentName(copy.Provider)
+			if !cfg.Display.AccountDisplay.ShowsAccount() {
+				copy.Account = ""
+			}
+			if !cfg.Display.AccountDisplay.ShowsPlan() {
+				copy.Plan = ""
+			}
 			view.Providers[i].Snapshot = &copy
 		}
 	}
@@ -776,9 +806,9 @@ func (s *Server) handleReprice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.Runtime.Config.Load()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	cfg, cfgErr := s.Runtime.ConfigSnapshot()
+	if cfgErr != "" {
+		writeError(w, http.StatusInternalServerError, cfgErr)
 		return
 	}
 	writeJSON(w, settingsView(currentSettings(cfg)))
@@ -814,7 +844,7 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request, loc
 	}
 	cfg, err := s.Runtime.UpdateSettings(func(cfg *config.Config) error {
 		for _, ch := range changes {
-			if err := applyOne(cfg, ch.key, ch.value); err != nil {
+			if err := rt.ApplyLocalSetting(cfg, ch.key, ch.value); err != nil {
 				return err
 			}
 		}
@@ -828,10 +858,16 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request, loc
 }
 
 func (s *Server) handleKeeperGet(w http.ResponseWriter, r *http.Request) {
-	cfg, err := s.Runtime.Config.Load()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	cfg, cfgErr := s.Runtime.ConfigSnapshot()
+	if cfgErr != "" {
+		writeError(w, http.StatusInternalServerError, cfgErr)
 		return
+	}
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 200 {
+			limit = parsed
+		}
 	}
 	snapshots := s.Runtime.KeeperSnapshots()
 	home, _ := os.UserHomeDir()
@@ -884,7 +920,7 @@ func (s *Server) handleKeeperGet(w http.ResponseWriter, r *http.Request) {
 		Reply   string    `json:"reply"`
 	}
 	executions := []executionView{}
-	for _, record := range s.Runtime.KeeperRecords(20) {
+	for _, record := range s.Runtime.KeeperRecords(limit) {
 		reply := record.OutputSnippet
 		if home != "" {
 			reply = strings.ReplaceAll(reply, home, "~")
@@ -1024,15 +1060,25 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pairAllowed(r *http.Request) bool {
-	address := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(address); err == nil {
-		address = host
-	}
+	address := pairClientKey(r)
 	now := time.Now()
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()
 	if s.pairTimes == nil {
 		s.pairTimes = map[string][]time.Time{}
+	}
+	for key, times := range s.pairTimes {
+		kept := times[:0]
+		for _, at := range times {
+			if now.Sub(at) < time.Minute {
+				kept = append(kept, at)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.pairTimes, key)
+		} else {
+			s.pairTimes[key] = kept
+		}
 	}
 	kept := s.pairTimes[address][:0]
 	for _, at := range s.pairTimes[address] {
@@ -1048,22 +1094,77 @@ func (s *Server) pairAllowed(r *http.Request) bool {
 	return true
 }
 
+func pairClientKey(r *http.Request) string {
+	address := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		address = host
+	}
+	if !isLoopbackHost(address) {
+		return address
+	}
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		first, _, _ := strings.Cut(forwarded, ",")
+		if value := strings.TrimSpace(first); value != "" {
+			return value
+		}
+	}
+	if login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login")); login != "" {
+		return login
+	}
+	return address
+}
+
 var upgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 const defaultWSValidation = 15 * time.Second
 
+const wsClientQueue = 32
+
 type wsClient struct {
 	conn *websocket.Conn
-	mu   sync.Mutex
+	send chan []byte
+	done chan struct{}
+	once sync.Once
 }
 
-func (c *wsClient) write(payload []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		return err
+func newWSClient(conn *websocket.Conn) *wsClient {
+	client := &wsClient{conn: conn, send: make(chan []byte, wsClientQueue), done: make(chan struct{})}
+	go client.writeLoop()
+	return client
+}
+
+func (c *wsClient) writeLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case payload := <-c.send:
+			if err := c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				c.close()
+				return
+			}
+			if err := c.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+				c.close()
+				return
+			}
+		}
 	}
-	return c.conn.WriteMessage(websocket.TextMessage, payload)
+}
+
+func (c *wsClient) enqueue(payload []byte) bool {
+	select {
+	case c.send <- payload:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, local bool) {
@@ -1088,7 +1189,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, local bool) {
 	if err != nil {
 		return
 	}
-	client := &wsClient{conn: conn}
+	client := newWSClient(conn)
 	s.mu.Lock()
 	s.wsClients[client] = true
 	s.mu.Unlock()
@@ -1096,7 +1197,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, local bool) {
 		s.mu.Lock()
 		delete(s.wsClients, client)
 		s.mu.Unlock()
-		conn.Close()
+		client.close()
 	}()
 
 	readDone := make(chan struct{})
@@ -1145,7 +1246,7 @@ func (s *Server) broadcast(event string, data any) {
 	s.mu.Unlock()
 	var failed []*wsClient
 	for _, client := range clients {
-		if err := client.write(payload); err != nil {
+		if !client.enqueue(payload) {
 			failed = append(failed, client)
 		}
 	}
@@ -1158,7 +1259,7 @@ func (s *Server) broadcast(event string, data any) {
 	}
 	s.mu.Unlock()
 	for _, client := range failed {
-		_ = client.conn.Close()
+		client.close()
 	}
 }
 
@@ -1186,25 +1287,98 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
 		return
 	}
+	s.webOnce.Do(s.initEmbeddedWeb)
+	if s.webHandler == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.webHandler.ServeHTTP(w, r)
+}
+
+func (s *Server) initEmbeddedWeb() {
 	sub, err := fs.Sub(web.FS, "dist")
 	if err != nil {
-		http.NotFound(w, r)
 		return
 	}
-	path := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
-	if path != "." && path != "" {
-		if info, err := fs.Stat(sub, path); err == nil && !info.IsDir() {
-			http.FileServer(http.FS(sub)).ServeHTTP(w, r)
+	files := http.FileServer(http.FS(sub))
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+		if path != "." && path != "" {
+			if info, err := fs.Stat(sub, path); err == nil && !info.IsDir() {
+				files.ServeHTTP(w, r)
+				return
+			}
+		}
+		data, err := fs.ReadFile(sub, "index.html")
+		if err != nil {
+			http.NotFound(w, r)
 			return
 		}
-	}
-	data, err := fs.ReadFile(sub, "index.html")
-	if err != nil {
-		http.NotFound(w, r)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(data)
+	})
+	s.webHandler = gzipHandler(handler)
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	writer      *gzip.Writer
+	compressing bool
+	wroteHeader bool
+}
+
+func (w *gzipResponseWriter) WriteHeader(status int) {
+	if w.wroteHeader {
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(data)
+	w.wroteHeader = true
+	if compressible(w.Header().Get("Content-Type")) {
+		w.compressing = true
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Del("Content-Length")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *gzipResponseWriter) Write(data []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.compressing {
+		return w.ResponseWriter.Write(data)
+	}
+	if w.writer == nil {
+		w.writer = gzip.NewWriter(w.ResponseWriter)
+	}
+	return w.writer.Write(data)
+}
+
+func (w *gzipResponseWriter) close() {
+	if w.writer != nil {
+		_ = w.writer.Close()
+	}
+}
+
+func gzipHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writer := &gzipResponseWriter{ResponseWriter: w}
+		next.ServeHTTP(writer, r)
+		writer.close()
+	})
+}
+
+func compressible(contentType string) bool {
+	contentType = strings.ToLower(contentType)
+	return strings.HasPrefix(contentType, "text/") ||
+		strings.Contains(contentType, "javascript") ||
+		strings.Contains(contentType, "json") ||
+		strings.Contains(contentType, "svg") ||
+		strings.Contains(contentType, "wasm")
 }
 
 // Shutdown stops HTTP/Unix listeners and the underlying runtime cleanly.
@@ -1225,6 +1399,9 @@ func (s *Server) Shutdown() {
 		}
 		if unixSrv != nil {
 			_ = unixSrv.Shutdown(ctx)
+		}
+		if s.logWriter != nil {
+			_ = s.logWriter.Close()
 		}
 	})
 }

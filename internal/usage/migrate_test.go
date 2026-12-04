@@ -98,7 +98,7 @@ func TestMigrationBackupAndRows(t *testing.T) {
 	}
 	var version int
 	_ = db.QueryRow("PRAGMA user_version").Scan(&version)
-	if version != 7 {
+	if version != 8 {
 		t.Fatalf("user_version = %d", version)
 	}
 	db.Close()

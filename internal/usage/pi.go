@@ -14,11 +14,15 @@ import (
 )
 
 // PiParser reads Pi agent session files.
-type PiParser struct{}
+type PiParser struct {
+	cursors FileCursorStore
+}
 
 const piParserVersion = "pi-v3"
 
 func NewPiParser() *PiParser { return &PiParser{} }
+
+func (p *PiParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *PiParser) Name() string                     { return "pi" }
 func (p *PiParser) ParserVersion() string            { return piParserVersion }
@@ -62,7 +66,14 @@ func (p *PiParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
+		var cursors []FileCursor
+		if since != nil {
+			files, cursors = FilterChangedFiles(p.cursors, piParserVersion, files)
+		} else {
+			cursors = FileCursorsFor(files, piParserVersion)
+		}
 		all = append(all, ParseFilesParallel(files, p.parseFile)...)
+		SaveParsedFileCursors(p.cursors, cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil
@@ -74,12 +85,18 @@ func (p *PiParser) parseFile(path string) []provider.UnifiedMessage {
 		return nil
 	}
 	defer file.Close()
+	fallbackTimestamp := int64(0)
+	if info, statErr := file.Stat(); statErr == nil {
+		fallbackTimestamp = info.ModTime().UnixMilli()
+	}
 
 	var messages []provider.UnifiedMessage
 	var currentSession, currentModel, currentProvider string
+	lineNumber := 0
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
+		lineNumber++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
@@ -121,10 +138,10 @@ func (p *PiParser) parseFile(path string) []provider.UnifiedMessage {
 			}
 			usage := message.Usage
 			tokens := provider.TokenBreakdown{
-				Input:      max64(firstNonNil(usage.Input, usage.InputTokens), 0),
-				Output:     max64(firstNonNil(usage.Output, usage.OutputTokens), 0),
-				CacheRead:  max64(deref(usage.CacheRead), 0),
-				CacheWrite: max64(deref(usage.CacheWrite), 0),
+				Input:      max(firstNonNil(usage.Input, usage.InputTokens), 0),
+				Output:     max(firstNonNil(usage.Output, usage.OutputTokens), 0),
+				CacheRead:  max(deref(usage.CacheRead), 0),
+				CacheWrite: max(deref(usage.CacheWrite), 0),
 			}
 			if tokens.IsEmpty() {
 				continue
@@ -154,17 +171,16 @@ func (p *PiParser) parseFile(path string) []provider.UnifiedMessage {
 			if message.Timestamp != nil {
 				timestamp = *message.Timestamp
 			} else if timestamp == 0 {
-				timestamp = time.Now().UnixMilli()
+				timestamp = fallbackTimestamp
 			}
 			key := message.ResponseID
 			if key == "" {
 				key = entry.ID
 			}
 			if key == "" {
-				key = sessionID + ":" + strconvI64(timestamp) + ":" + model
+				key = sessionID + ":" + itoaInt(lineNumber) + ":" + model
 			}
 			msg := provider.NewMessage("pi", model, providerID, sessionID, key, timestamp, tokens)
-			msg.PricingDay = provider.LocalDateString(timestamp)
 			msg.ParserVersion = piParserVersion
 			messages = append(messages, msg)
 		}

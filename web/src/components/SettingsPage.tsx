@@ -11,7 +11,7 @@ const MODES: Array<[ThemeMode, "settings.followSystem" | "settings.light" | "set
   ["dark", "settings.dark"],
 ];
 
-const SCAN_SECONDS = [60, 120, 300, 600, 900];
+const SCAN_SECONDS = [0, 60, 120, 300, 600, 900];
 const LEVELS = ["off", "in_app", "terminal", "system"] as const;
 const SOUNDS = ["chime", "Hero", "Glass", "Submarine", "none"] as const;
 
@@ -57,10 +57,7 @@ export function SettingsPage() {
   };
 
   const value = <T,>(key: string, fallback: T): T => setting<T>(key, fallback);
-  const scanSeconds = () => {
-    const seconds = Number(value("display.auto_refresh_secs", 900));
-    return seconds > 0 ? seconds : 900;
-  };
+  const scanSeconds = () => Number(value("display.auto_refresh_secs", 900));
 
   onMount(() => {
     setStandalone(document.documentElement.dataset.mode === "standalone");
@@ -167,7 +164,7 @@ export function SettingsPage() {
           <div class="tp-card" style={{ overflow: "hidden" }}>
             <div class="li" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
               <div class="tx">{t("settings.usageScanInterval")}</div>
-              <div class="seg" style={{ display: "grid", "grid-template-columns": "repeat(5, minmax(0, 1fr))", padding: "2px" }}>
+              <div class="seg" style={{ display: "grid", "grid-template-columns": "repeat(6, minmax(0, 1fr))", padding: "2px" }}>
                 <For each={SCAN_SECONDS}>
                   {(seconds) => (
                     <button
@@ -175,7 +172,7 @@ export function SettingsPage() {
                       style={{ height: "30px", "font-size": "12px", padding: "0 2px" }}
                       onClick={() => void update("display.auto_refresh_secs", seconds)}
                     >
-                      {`${seconds / 60}m`}
+                      {seconds === 0 ? t("settings.refreshOff") : `${seconds / 60}m`}
                     </button>
                   )}
                 </For>
@@ -250,6 +247,9 @@ export function SettingsPage() {
             </button>
           </div>
           <p class="note">{t("settings.refreshIntervalHint")}</p>
+          <Show when={scanSeconds() === 0 && value("keeper.enabled", false)}>
+            <p class="note">{t("settings.refreshOffKeeperHint")}</p>
+          </Show>
 
           <div class="sec">{t("settings.queriedProviders")}</div>
           <ProviderOrderList />
