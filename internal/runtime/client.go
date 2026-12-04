@@ -21,6 +21,7 @@ type Client interface {
 	Quota() (QuotaView, error)
 	KeeperRecords(limit int) ([]keeper.ExecutionRecord, error)
 	Refresh(usage, quota bool) (RefreshResult, error)
+	AutoRefresh(usage, quota bool) (RefreshResult, error)
 	PatchSettings(updates map[string]any) (config.Config, error)
 	KeeperPing(agent, group string) error
 	Subscribe() (<-chan Event, func(), error)
@@ -71,6 +72,10 @@ func (c *InProcessClient) KeeperRecords(limit int) ([]keeper.ExecutionRecord, er
 
 func (c *InProcessClient) Refresh(usage, quota bool) (RefreshResult, error) {
 	return c.Runtime.RequestRefresh(usage, quota), nil
+}
+
+func (c *InProcessClient) AutoRefresh(usage, quota bool) (RefreshResult, error) {
+	return c.Runtime.RequestAutoRefresh(usage, quota), nil
 }
 
 func (c *InProcessClient) PatchSettings(updates map[string]any) (config.Config, error) {

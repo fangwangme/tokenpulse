@@ -15,14 +15,12 @@ import (
 
 // PiParser reads Pi agent session files.
 type PiParser struct {
-	cursors FileCursorStore
+	cursorBuffer
 }
 
 const piParserVersion = "pi-v3"
 
 func NewPiParser() *PiParser { return &PiParser{} }
-
-func (p *PiParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *PiParser) Name() string                     { return "pi" }
 func (p *PiParser) ParserVersion() string            { return piParserVersion }
@@ -63,17 +61,18 @@ type piUsage struct {
 }
 
 func (p *PiParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
 		var cursors []FileCursor
 		if since != nil {
-			files, cursors = FilterChangedFiles(p.cursors, piParserVersion, files)
+			files, cursors = FilterChangedFiles(p.store, piParserVersion, files)
 		} else {
 			cursors = FileCursorsFor(files, piParserVersion)
 		}
 		all = append(all, ParseFilesParallel(files, p.parseFile)...)
-		SaveParsedFileCursors(p.cursors, cursors)
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil

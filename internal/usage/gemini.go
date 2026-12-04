@@ -14,14 +14,12 @@ import (
 
 // GeminiParser reads Gemini CLI session files (legacy JSON and streamed JSONL).
 type GeminiParser struct {
-	cursors FileCursorStore
+	cursorBuffer
 }
 
 const geminiParserVersion = "gemini-v3"
 
 func NewGeminiParser() *GeminiParser { return &GeminiParser{} }
-
-func (p *GeminiParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *GeminiParser) Name() string                     { return "gemini" }
 func (p *GeminiParser) ParserVersion() string            { return geminiParserVersion }
@@ -66,6 +64,7 @@ func (t GeminiTokens) Breakdown() provider.TokenBreakdown {
 }
 
 func (p *GeminiParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"json", "jsonl"}, since)
@@ -78,12 +77,12 @@ func (p *GeminiParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error
 		}
 		var cursors []FileCursor
 		if since != nil {
-			filtered, cursors = FilterChangedFiles(p.cursors, geminiParserVersion, filtered)
+			filtered, cursors = FilterChangedFiles(p.store, geminiParserVersion, filtered)
 		} else {
 			cursors = FileCursorsFor(filtered, geminiParserVersion)
 		}
 		all = append(all, ParseFilesParallel(filtered, p.parseFile)...)
-		SaveParsedFileCursors(p.cursors, cursors)
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil

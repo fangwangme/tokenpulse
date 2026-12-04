@@ -21,6 +21,7 @@ import (
 )
 
 const ManualRefreshInterval = 60 * time.Second
+const AutoRefreshInterval = 5 * time.Minute
 
 type QuotaError struct {
 	Message string    `json:"message"`
@@ -354,6 +355,14 @@ func (r *Runtime) KeeperRecords(limit int) []keeper.ExecutionRecord {
 // RequestRefresh runs a synchronous refresh subject to the 60-second per-target
 // manual cooldown.
 func (r *Runtime) RequestRefresh(usage, quotaWanted bool) RefreshResult {
+	return r.requestRefresh(usage, quotaWanted, ManualRefreshInterval)
+}
+
+func (r *Runtime) RequestAutoRefresh(usage, quotaWanted bool) RefreshResult {
+	return r.requestRefresh(usage, quotaWanted, AutoRefreshInterval)
+}
+
+func (r *Runtime) requestRefresh(usage, quotaWanted bool, interval time.Duration) RefreshResult {
 	if !r.beginTask() {
 		st := r.Status()
 		return RefreshResult{ScannedAt: st.ScannedAt, FetchedAt: st.FetchedAt}
@@ -370,10 +379,6 @@ func (r *Runtime) RequestRefresh(usage, quotaWanted bool) RefreshResult {
 	lastQuota := r.lastManualQuota
 	if r.lastQuotaRefresh.After(lastQuota) {
 		lastQuota = r.lastQuotaRefresh
-	}
-	interval := ManualRefreshInterval
-	if cfg.Display.AutoRefreshSecs == 0 {
-		interval = 5 * time.Minute
 	}
 	allowUsage, allowQuota, retryAfter := refreshGate(now, lastUsage, lastQuota, usage, quotaWanted, interval)
 	scannedAt := r.lastScannedAt

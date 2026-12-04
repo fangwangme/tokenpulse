@@ -214,7 +214,7 @@ tokenpulse config set quota_display_mode=used
 # startup; OS light/dark switches are picked up on refresh.
 tokenpulse config set theme=dark
 
-# Background refresh interval in minutes (0, 1, 2, 5, 10, 15); 0 stops serve polling, and open TUI/Web clients refresh every 5 minutes
+# Background refresh interval in minutes (0, 1, 2, 5, 10, 15); 0 stops serve polling, open TUI/Web clients refresh every 5 minutes, and manual refreshes keep their 60-second cooldown
 tokenpulse config set auto_refresh_interval=15
 
 # Show empty providers in the dashboard

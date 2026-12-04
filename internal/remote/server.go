@@ -775,6 +775,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Usage *bool `json:"usage"`
 		Quota *bool `json:"quota"`
+		Auto  *bool `json:"auto"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
 	usage, quotaWanted := true, true
@@ -783,6 +784,10 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Quota != nil {
 		quotaWanted = *body.Quota
+	}
+	if body.Auto != nil && *body.Auto {
+		writeJSON(w, s.Runtime.RequestAutoRefresh(usage, quotaWanted))
+		return
 	}
 	writeJSON(w, s.Runtime.RequestRefresh(usage, quotaWanted))
 }
@@ -1103,9 +1108,11 @@ func pairClientKey(r *http.Request) string {
 		return address
 	}
 	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		first, _, _ := strings.Cut(forwarded, ",")
-		if value := strings.TrimSpace(first); value != "" {
-			return value
+		parts := strings.Split(forwarded, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if value := strings.TrimSpace(parts[i]); value != "" {
+				return value
+			}
 		}
 	}
 	if login := strings.TrimSpace(r.Header.Get("Tailscale-User-Login")); login != "" {

@@ -190,6 +190,7 @@ type recoveryTickMsg struct{}
 type refreshMsg struct {
 	result rt.RefreshResult
 	err    error
+	auto   bool
 }
 type webToggleMsg struct {
 	client      rt.Client
@@ -747,7 +748,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setStatus("Keeper: "+msg.err.Error(), 2)
 		} else {
-			m.keeperLog = newestFirst(msg.records)
+			m.keeperLog = msg.records
 			m.keeperLoaded = true
 		}
 		return m, nil
@@ -776,16 +777,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m, nil
-}
-
-// newestFirst converts the keeper history's old-to-new slice into the display
-// order every page expects.
-func newestFirst(records []keeper.ExecutionRecord) []keeper.ExecutionRecord {
-	out := make([]keeper.ExecutionRecord, len(records))
-	for i := range records {
-		out[len(records)-1-i] = records[i]
-	}
-	return out
 }
 
 func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
@@ -824,9 +815,12 @@ func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
 	if msg.status.FetchedAt != previous.FetchedAt {
 		cmds = append(cmds, m.fetchQuotaCmd())
 	}
-	if m.configValue().Display.AutoRefreshSecs == 0 && time.Since(m.lastAutoRequest) >= 5*time.Minute {
+	if m.lastAutoRequest.IsZero() {
 		m.lastAutoRequest = time.Now()
-		cmds = append(cmds, m.refreshCmd())
+	}
+	if m.configValue().Display.AutoRefreshSecs == 0 && time.Since(m.lastAutoRequest) >= rt.AutoRefreshInterval {
+		m.lastAutoRequest = time.Now()
+		cmds = append(cmds, m.autoRefreshCmd())
 	}
 	cmds = append(cmds, m.statusPollCmd())
 	return m, tea.Batch(cmds...)
@@ -996,14 +990,20 @@ func (m *model) handleModelDetail(msg modelDetailMsg) (tea.Model, tea.Cmd) {
 func (m *model) handleRefresh(msg refreshMsg) tea.Cmd {
 	theme := m.themeCheckCmd()
 	if msg.err != nil {
-		m.setStatus("Refresh: "+msg.err.Error(), 2)
+		if !msg.auto {
+			m.setStatus("Refresh: "+msg.err.Error(), 2)
+		}
 		return theme
 	}
 	if msg.result.Throttled && !msg.result.Accepted {
-		m.setStatus(fmt.Sprintf("Showing cache; retry in %ds", msg.result.RetryAfter), 1)
+		if !msg.auto {
+			m.setStatus(fmt.Sprintf("Showing cache; retry in %ds", msg.result.RetryAfter), 1)
+		}
 		return theme
 	}
-	m.setToast("Refresh complete")
+	if !msg.auto {
+		m.setToast("Refresh complete")
+	}
 	m.refreshedAt = time.Now()
 	m.refreshRangeUsage()
 	m.activityKey = ""
@@ -1515,6 +1515,17 @@ func (m *model) refreshCmd() tea.Cmd {
 	return func() tea.Msg {
 		result, err := client.Refresh(true, true)
 		return refreshMsg{result: result, err: err}
+	}
+}
+
+func (m *model) autoRefreshCmd() tea.Cmd {
+	client := m.client
+	if client == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		result, err := client.AutoRefresh(true, true)
+		return refreshMsg{result: result, err: err, auto: true}
 	}
 }
 

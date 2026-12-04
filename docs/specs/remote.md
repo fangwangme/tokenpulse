@@ -30,10 +30,12 @@ Keeper. The TUI stays a full client of the same data.
   run on HTTP read paths; `/api/usage*` and `/api/quota` read only the cache.
 - **Requested refresh** (`POST /api/refresh` or TUI `r`) runs the requested
   work and waits for it so the next read sees fresh data without resetting the
-  periodic timer. Each target (`usage`, `quota`) has a 60-second cooldown: a
-  second request inside that window returns `200` with `accepted:false`,
-  `throttled:true`, and the cached timestamps. A quota refresh request when
-  `display.refresh_quota` is `false` does not consume the quota cooldown.
+  periodic timer. A manual request uses a 60-second cooldown; the foreground
+  automatic request sent with `auto: true` when `display.auto_refresh_secs = 0`
+  uses the 5-minute client-refresh window. A request inside its cooldown
+  returns `200` with `accepted:false`, `throttled:true`, and the cached
+  timestamps. A quota refresh request when `display.refresh_quota` is `false`
+  does not consume the quota cooldown.
 - **Config.** Settings and Keeper writes from the phone, TUI, and CLI (when
   attached over `serve.sock`) share one validated patch path, are serialized
   through the runtime, and are saved atomically to `config.toml`. The runtime
@@ -99,7 +101,7 @@ conflicting in-flight action, 429 rate limited.
 | GET | `/api/usage/day?date=&agents=` | the day detail |
 | GET | `/api/usage/model?model=&from=&to=&agents=` | the model detail (date span bounded per `usage-report.md`) |
 | GET | `/api/quota` | `{ providers: [{ provider, enabled, snapshot, error: { message, at } \| null }], fetchedAt }`, ordered and shaped per `quota.md` with `account` stripped according to `display.account_display`; always the cache, never a provider call |
-| POST | `/api/refresh` | body `{ usage?: bool, quota?: bool }` (both default true); waits for the work and answers `{ accepted, throttled, retryAfter, scannedAt, fetchedAt }`; inside the 60-second cooldown it answers `200` with `accepted:false` and leaves the cache untouched |
+| POST | `/api/refresh` | body `{ usage?: bool, quota?: bool, auto?: bool }` (both default true); waits for the work and answers `{ accepted, throttled, retryAfter, scannedAt, fetchedAt }`; a manual request uses the 60-second cooldown, `auto:true` uses the 5-minute foreground window, and a throttled request answers `200` with `accepted:false` and leaves the cache untouched |
 | GET | `/api/settings` | the phone-editable settings with their allowed values |
 | PATCH | `/api/settings` | partial update of phone-editable settings; answers the new settings |
 | GET | `/api/keeper?limit=` | per agent: engine state, daily wakeup and weekly toggles and time, weekly targets with last-fired time, and the newest executions (newest-first, default 20, bounded optional `limit`; time, agent, trigger, status, model, reply excerpt) |

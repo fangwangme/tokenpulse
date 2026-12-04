@@ -18,12 +18,10 @@ const copilotEventName = "gen_ai.client.inference.operation.details"
 
 // CopilotParser reads Copilot OTEL event logs and session-state event logs.
 type CopilotParser struct {
-	cursors FileCursorStore
+	cursorBuffer
 }
 
 func NewCopilotParser() *CopilotParser { return &CopilotParser{} }
-
-func (p *CopilotParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *CopilotParser) Name() string                     { return "copilot" }
 func (p *CopilotParser) ParserVersion() string            { return copilotParserVersion }
@@ -42,17 +40,18 @@ func (p *CopilotParser) SessionPaths() []string {
 }
 
 func (p *CopilotParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
 		var cursors []FileCursor
 		if since != nil {
-			files, cursors = FilterChangedFiles(p.cursors, copilotParserVersion, files)
+			files, cursors = FilterChangedFiles(p.store, copilotParserVersion, files)
 		} else {
 			cursors = FileCursorsFor(files, copilotParserVersion)
 		}
 		all = append(all, ParseFilesParallel(files, p.parseFile)...)
-		SaveParsedFileCursors(p.cursors, cursors)
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil

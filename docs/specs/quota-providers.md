@@ -140,6 +140,8 @@ not missed.
 To keep `tokenpulse.db` bounded while preserving long-term trend data, a
 periodic background compaction runs at most once per day:
 
+- The 30-day quota cutoff is computed in UTC, matching the `observed_at`
+  timestamps written by `FetchAll`, so non-UTC hosts keep the same boundary.
 - `quota_observations` older than 30 days are aggregated by local date,
   `provider`, `window_label`, and `model_family` into `quota_daily_summary`
   (`sample_count`, `avg_used_percent`, `max_used_percent`,

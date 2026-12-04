@@ -7,6 +7,42 @@ import (
 
 // Protects quota-providers.md "History compaction": aged raw rows roll up into
 // daily summaries and are pruned, while recent rows stay.
+func TestCompactQuotaCutoffUsesUTC(t *testing.T) {
+	dir := t.TempDir()
+	cache := NewCache(dir)
+	db, err := cache.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone := time.FixedZone("UTC+8", 8*60*60)
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, zone)
+	younger := time.Date(2026, 10, 26, 5, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	older := time.Date(2026, 10, 26, 3, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	if _, err := db.Exec(`INSERT INTO quota_observations
+        (provider, observed_at, fetched_at, plan, account, window_label, model_family, used_percent, resets_at, period_duration_ms)
+        VALUES ('claude', ?1, ?1, 'max', 'a', 'Session (5h)', 'Sonnet', 40, NULL, NULL),
+               ('claude', ?2, ?2, 'max', 'a', 'Session (5h)', 'Sonnet', 60, NULL, NULL)`, younger, older); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	if err := cache.Compact(now); err != nil {
+		t.Fatal(err)
+	}
+	db, err = cache.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM quota_observations WHERE observed_at = ?1", younger).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatal("compaction removed a quota observation younger than 30 UTC days")
+	}
+}
+
 func TestCompactRollsUpAgedHistory(t *testing.T) {
 	dir := t.TempDir()
 	cache := NewCache(dir)

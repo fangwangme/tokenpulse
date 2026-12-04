@@ -278,9 +278,6 @@ func (m *model) changeSetting() tea.Cmd {
 
 func (m *model) nextRefreshInterval() uint32 {
 	options := []uint32{0, 60, 120, 300, 600, 900}
-	if m.client != nil && m.client.IsRemote() {
-		options = []uint32{60, 120, 300, 600, 900}
-	}
 	current := m.configValue().Display.AutoRefreshSecs
 	for index, value := range options {
 		if value == current {

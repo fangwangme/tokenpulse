@@ -202,19 +202,19 @@ interface RefreshResult {
   retryAfter: number;
 }
 
-async function manualRefresh(flags: { usage: boolean; quota: boolean }): Promise<RefreshResult> {
+async function manualRefresh(flags: { usage: boolean; quota: boolean }, auto = false): Promise<RefreshResult> {
   const result = await api<RefreshResult>("/api/refresh", {
     method: "POST",
-    body: JSON.stringify(flags),
+    body: JSON.stringify({ ...flags, auto }),
   });
-  if (result.throttled) {
+  if (result.throttled && !auto) {
     showToast(t("refresh.cached", { secs: Math.max(1, result.retryAfter) }));
   }
   return result;
 }
 
-export async function refreshUsage(): Promise<void> {
-  await manualRefresh({ usage: true, quota: false });
+export async function refreshUsage(auto = false): Promise<void> {
+  await manualRefresh({ usage: true, quota: false }, auto);
 }
 
 export async function request(message: {
@@ -228,9 +228,10 @@ export async function request(message: {
       to?: string;
       agents: string[];
       force?: boolean;
+      auto?: boolean;
     };
     if (payload.force) {
-      await refreshUsage();
+      await refreshUsage(payload.auto);
     }
     const params = new URLSearchParams({ preset: payload.preset, agents: payload.agents.join(",") });
     if (payload.from) params.set("from", payload.from);

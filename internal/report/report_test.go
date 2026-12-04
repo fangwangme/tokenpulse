@@ -276,6 +276,17 @@ func TestReportCacheKeyAndClear(t *testing.T) {
 	}
 }
 
+func TestCachePutSkipsStaleGeneration(t *testing.T) {
+	service := NewService(t.TempDir() + "/usage.db")
+	generation := service.generation
+	service.cachePut("key", "value", generation)
+	service.Clear()
+	service.cachePut("key", "stale", generation)
+	if _, ok := service.cacheGet("key"); ok {
+		t.Fatal("a report computed before Clear was written back into the cache")
+	}
+}
+
 // Protects usage-report.md "Presets and ranges": all with no usage starts today.
 func TestAllWithoutUsageStartsToday(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)

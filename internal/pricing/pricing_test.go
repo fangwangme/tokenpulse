@@ -230,6 +230,31 @@ func TestRetryIntervalAfterFailure(t *testing.T) {
 	}
 }
 
+func TestForcedLoadReturnsInflightFailure(t *testing.T) {
+	dir := t.TempDir()
+	service := NewService(dir, dir+"/usage.db")
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	service.Fetch = func(string) ([]byte, error) {
+		started <- struct{}{}
+		<-release
+		return nil, errors.New("offline")
+	}
+	first := make(chan error, 1)
+	go func() { first <- service.Load(true) }()
+	<-started
+	second := make(chan error, 1)
+	go func() { second <- service.Load(true) }()
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if err := <-first; err == nil {
+		t.Fatal("the fetching caller did not return the fetch error")
+	}
+	if err := <-second; err == nil {
+		t.Fatal("a coalesced forced load returned nil after the in-flight fetch failed")
+	}
+}
+
 // Protects pricing.md "Reprice": a stale fingerprint refuses and writes nothing.
 func TestRepriceRefusesStaleFingerprint(t *testing.T) {
 	dir := t.TempDir()

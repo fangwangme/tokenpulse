@@ -21,9 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI**: `--csv daily` emits one row per date and source, `--raw` refreshes the ledger unless `--no-scan`, `--csv` conflicts with `--json`, and `--date` requires `--raw`.
 
 ### Fixed
-- **Pricing**: published zero cache rates stay zero, `o1`/`o3`/`o4` resolve to official OpenAI prices, catalog refreshes no longer block readers, and the dirty flag clears only after a successful period sync.
+- **Pricing**: published zero cache rates stay zero, `o1`/`o3`/`o4` resolve to official OpenAI prices, catalog refreshes no longer block readers, failed model recomputations survive a later sync, and a coalesced forced load returns the in-flight fetch error when no catalog is available.
 - **Parsers**: OpenCode scan errors and missing timestamps no longer produce synthetic rows, Codex keeps total-only compacted steps, Pi missing timestamps stay stable, Gemini ignores empty session ids and zero-token rows, and Copilot keys no longer collide.
-- **Remote safety**: quota and usage reads no longer race on cached slices, `/api/quota` strips accounts per `account_display`, `/api/keeper` returns newest-first with a bounded limit, pairing rate limits use the forwarded client identity behind Tailscale Serve, and WebSocket broadcasts no longer block on a stalled phone.
+- **Incremental scanning**: parser cursors are committed only after the ledger ingestion succeeds, so a transient database failure is retried on the next scan instead of treating the files as unchanged.
+- **Report cache**: a report computed during a concurrent `Clear` can no longer repopulate stale data, metadata is generation-guarded, and the read handle is synchronized with shutdown.
+- **Keeper**: the TUI and Web show executions newest-first, and daily failure retries stop at local midnight instead of stamping the next day as already triggered.
+- **Refresh controls**: the attached TUI offers the `0` interval again; manual refreshes keep the 60-second cooldown, foreground automatic refreshes use the 5-minute window, and automatic refreshes no longer show throttle toast or status banners.
+- **Remote safety**: quota and usage reads no longer race on cached slices, `/api/quota` strips accounts per `account_display`, `/api/keeper` returns newest-first with a bounded limit, pairing rate limits use the proxy-appended forwarded identity instead of a spoofable first entry, and WebSocket broadcasts no longer block on a stalled phone.
+- **Frontend build**: the tracked `web/dist/index.html` stays the documented placeholder, so a plain `go build` no longer embeds hashes for missing JavaScript and CSS assets.
 - **Notifications**: the TUI and headless daemon no longer write BEL or OSC 9 to stdout, and Linux terminal notifications ring once.
 
 ## [0.8.6] - 2026-12-04

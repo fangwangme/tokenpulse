@@ -257,8 +257,8 @@ func TestKeeperUsesNewestRecord(t *testing.T) {
 	cfg := config.Default()
 	now := time.Now()
 	records := []keeper.ExecutionRecord{
-		{Agent: "codex", Model: "older", Timestamp: now.Add(-2 * time.Hour), Success: true, DurationMs: 100},
 		{Agent: "codex", Model: "newer", Timestamp: now.Add(-time.Hour), Success: true, DurationMs: 200},
+		{Agent: "codex", Model: "older", Timestamp: now.Add(-2 * time.Hour), Success: true, DurationMs: 100},
 	}
 	m := &model{opts: Options{Config: cfg}, cfg: cfg, themeOverride: -1, width: 180, height: 60}
 	next, _ := m.Update(keeperLogMsg{records: records})

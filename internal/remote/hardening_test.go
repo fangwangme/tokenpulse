@@ -2,6 +2,7 @@ package remote
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -63,6 +64,33 @@ func TestPairMethodAndPerIPLimit(t *testing.T) {
 	r.RemoteAddr = "10.0.0.2:1234"
 	if got := perform(server, r); got.Code != http.StatusUnauthorized {
 		t.Fatalf("other IP = %d", got.Code)
+	}
+}
+
+func TestPairUsesLastForwardedFor(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "https://tokenpulse.test/api/pair", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7, 203.0.113.9")
+	if got := pairClientKey(r); got != "203.0.113.9" {
+		t.Fatalf("pairClientKey = %q, want the proxy-appended peer", got)
+	}
+}
+
+func TestPairRateLimitIgnoresSpoofedForwardedForPrefix(t *testing.T) {
+	server := testServer(t)
+	for i := 0; i < 10; i++ {
+		r := httptest.NewRequest(http.MethodPost, "https://tokenpulse.test/api/pair", nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d, 203.0.113.9", i+1))
+		if !server.pairAllowed(r) {
+			t.Fatalf("attempt %d was limited before the tenth", i+1)
+		}
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://tokenpulse.test/api/pair", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.9")
+	if server.pairAllowed(r) {
+		t.Fatal("rotating the spoofed prefix bypassed the pair rate limit")
 	}
 }
 

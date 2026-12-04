@@ -74,6 +74,23 @@ func TestRefreshGateCooldown(t *testing.T) {
 	}
 }
 
+func TestAutoRefreshGateUsesFiveMinutes(t *testing.T) {
+	now := time.Now()
+	last := now.Add(-2 * time.Minute)
+	allowUsage, _, retry := refreshGate(now, last, time.Time{}, true, false, AutoRefreshInterval)
+	if allowUsage || retry < 179 || retry > 181 {
+		t.Fatalf("auto gate inside five minutes = (%v, %d)", allowUsage, retry)
+	}
+	allowUsage, _, _ = refreshGate(now, now.Add(-5*time.Minute), time.Time{}, true, false, AutoRefreshInterval)
+	if !allowUsage {
+		t.Fatal("auto gate did not allow a five-minute-old refresh")
+	}
+	allowUsage, _, _ = refreshGate(now, last, time.Time{}, true, false, ManualRefreshInterval)
+	if !allowUsage {
+		t.Fatal("manual gate did not allow a two-minute-old refresh")
+	}
+}
+
 func TestApplyLocalSettingProviderOrder(t *testing.T) {
 	cfg := config.Default()
 	if err := ApplyLocalSetting(&cfg, "display.quota_provider_order", []any{"opencode", "claude", "opencode"}); err != nil {

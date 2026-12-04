@@ -59,6 +59,10 @@ func (c *recordingClient) KeeperRecords(int) ([]keeper.ExecutionRecord, error) {
 func (c *recordingClient) Refresh(bool, bool) (rt.RefreshResult, error) {
 	return rt.RefreshResult{Accepted: true}, nil
 }
+
+func (c *recordingClient) AutoRefresh(bool, bool) (rt.RefreshResult, error) {
+	return rt.RefreshResult{Accepted: true}, nil
+}
 func (c *recordingClient) PatchSettings(map[string]any) (config.Config, error) {
 	return c.cfg, errors.New("not supported in this test")
 }

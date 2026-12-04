@@ -309,6 +309,12 @@ func (s *SocketClient) Refresh(usage, quota bool) (rt.RefreshResult, error) {
 	return res, err
 }
 
+func (s *SocketClient) AutoRefresh(usage, quota bool) (rt.RefreshResult, error) {
+	var res rt.RefreshResult
+	err := s.Local.Post("/api/refresh", map[string]bool{"usage": usage, "quota": quota, "auto": true}, &res)
+	return res, err
+}
+
 func (s *SocketClient) PatchSettings(updates map[string]any) (config.Config, error) {
 	if err := s.Local.Patch("/api/settings", updates, nil); err != nil {
 		return config.Config{}, err

@@ -18,14 +18,12 @@ import (
 
 // CodexParser reads Codex rollout files, plain or zstd-compressed.
 type CodexParser struct {
-	cursors FileCursorStore
+	cursorBuffer
 }
 
 const codexParserVersion = "codex-v4"
 
 func NewCodexParser() *CodexParser { return &CodexParser{} }
-
-func (p *CodexParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *CodexParser) Name() string                     { return "codex" }
 func (p *CodexParser) ParserVersion() string            { return codexParserVersion }
@@ -107,17 +105,18 @@ func (u codexUsage) tokens() provider.TokenBreakdown {
 }
 
 func (p *CodexParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl", "zst"}, since)
 		var cursors []FileCursor
 		if since != nil {
-			files, cursors = FilterChangedFiles(p.cursors, codexParserVersion, files)
+			files, cursors = FilterChangedFiles(p.store, codexParserVersion, files)
 		} else {
 			cursors = FileCursorsFor(files, codexParserVersion)
 		}
 		all = append(all, ParseFilesParallel(files, p.parseFile)...)
-		SaveParsedFileCursors(p.cursors, cursors)
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil

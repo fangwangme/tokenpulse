@@ -206,7 +206,7 @@ export function UsagePage() {
   });
 
 
-  const loadUsage = async (force = false) => {
+  const loadUsage = async (force = false, auto = false) => {
     if (!state.usageEnabled || activeAgents().size === 0) return;
     const agents = Array.from(activeAgents());
     const seq = ++usageReqSeq;
@@ -221,6 +221,7 @@ export function UsagePage() {
           to: range() === "custom" ? customTo() : undefined,
           agents,
           force,
+          auto,
         },
       })) as UsageGetPayload;
       if (seq !== usageReqSeq) return;
@@ -289,7 +290,7 @@ export function UsagePage() {
     if (!rep) return;
     const staleMs = scanIntervalToMs(state.usageScanInterval) + 30_000;
     if (Date.now() - rep.scannedAt > staleMs) {
-      void loadUsage(state.usageScanInterval === "off");
+      void loadUsage(state.usageScanInterval === "off", true);
     }
   };
 

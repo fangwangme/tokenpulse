@@ -22,6 +22,37 @@ type SetFileCursorStore interface {
 	SetFileCursorStore(store FileCursorStore)
 }
 
+type FileCursorCommitter interface {
+	TakeFileCursors() []FileCursor
+}
+
+type cursorBuffer struct {
+	store   FileCursorStore
+	pending []FileCursor
+}
+
+func (b *cursorBuffer) SetFileCursorStore(store FileCursorStore) { b.store = store }
+
+func (b *cursorBuffer) resetCursors() { b.pending = nil }
+
+func (b *cursorBuffer) stageCursors(cursors []FileCursor) {
+	b.pending = append(b.pending, cursors...)
+}
+
+func (b *cursorBuffer) TakeFileCursors() []FileCursor {
+	out := b.pending
+	b.pending = nil
+	return out
+}
+
+func CommitParserCursors(parser Parser, store FileCursorStore) {
+	committer, ok := parser.(FileCursorCommitter)
+	if !ok {
+		return
+	}
+	SaveParsedFileCursors(store, committer.TakeFileCursors())
+}
+
 // FilterChangedFiles drops files whose size and mtime still match the stored
 // cursor and returns cursors to persist after the kept files are parsed.
 func FilterChangedFiles(store FileCursorStore, parserVersion string, files []string) ([]string, []FileCursor) {

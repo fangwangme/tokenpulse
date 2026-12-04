@@ -378,19 +378,21 @@ func selectCatalog(modelsDev, litellm providerCatalog) map[string]Price {
 
 // Service owns the catalog and its periods.
 type Service struct {
-	mu          sync.Mutex
-	CachePath   string
-	UsageDB     string
-	Catalog     map[string]Price
-	FetchedAt   time.Time
-	NextRetry   time.Time
-	Loaded      bool
-	client      *http.Client
-	Now         func() time.Time
-	Fetch       func(url string) ([]byte, error)
-	dirty       bool
-	refreshing  bool
-	refreshDone chan struct{}
+	mu               sync.Mutex
+	CachePath        string
+	UsageDB          string
+	Catalog          map[string]Price
+	FetchedAt        time.Time
+	NextRetry        time.Time
+	Loaded           bool
+	client           *http.Client
+	Now              func() time.Time
+	Fetch            func(url string) ([]byte, error)
+	dirty            bool
+	pendingRecompute map[string]bool
+	refreshing       bool
+	refreshDone      chan struct{}
+	refreshErr       error
 }
 
 func NewService(dataDir, usageDB string) *Service {
@@ -413,39 +415,18 @@ func (s *Service) Available() bool {
 // age, and a failure with no catalog is an error. Concurrent callers share one
 // in-flight fetch and never hold the mutex across the network request.
 func (s *Service) Load(force bool) error {
-	for {
-		s.mu.Lock()
-		now := s.Now()
-		if !s.Loaded {
-			s.loadCache()
-			s.Loaded = true
-		}
-		if s.refreshing {
-			done := s.refreshDone
-			s.mu.Unlock()
-			<-done
-			return nil
-		}
-		if !force {
-			if len(s.Catalog) > 0 && now.Sub(s.FetchedAt) <= dayDuration {
-				s.mu.Unlock()
-				return nil
-			}
-			if now.Before(s.NextRetry) {
-				s.mu.Unlock()
-				return nil
-			}
-		}
-		s.refreshing = true
-		s.refreshDone = make(chan struct{})
+	s.mu.Lock()
+	now := s.Now()
+	if !s.Loaded {
+		s.loadCache()
+		s.Loaded = true
+	}
+	if s.refreshing {
 		done := s.refreshDone
 		s.mu.Unlock()
-
-		err := s.fetchAndBuild()
-
+		<-done
 		s.mu.Lock()
-		s.refreshing = false
-		close(done)
+		err := s.refreshErr
 		empty := len(s.Catalog) == 0
 		s.mu.Unlock()
 		if force && err != nil && empty {
@@ -453,6 +434,34 @@ func (s *Service) Load(force bool) error {
 		}
 		return nil
 	}
+	if !force {
+		if len(s.Catalog) > 0 && now.Sub(s.FetchedAt) <= dayDuration {
+			s.mu.Unlock()
+			return nil
+		}
+		if now.Before(s.NextRetry) {
+			s.mu.Unlock()
+			return nil
+		}
+	}
+	s.refreshing = true
+	s.refreshErr = nil
+	s.refreshDone = make(chan struct{})
+	done := s.refreshDone
+	s.mu.Unlock()
+
+	err := s.fetchAndBuild()
+
+	s.mu.Lock()
+	s.refreshing = false
+	s.refreshErr = err
+	close(done)
+	empty := len(s.Catalog) == 0
+	s.mu.Unlock()
+	if force && err != nil && empty {
+		return err
+	}
+	return nil
 }
 
 // Sync makes the stored periods match the catalog and backfills newly priced
@@ -479,16 +488,32 @@ func (s *Service) Sync(db *sql.DB) error {
 		return err
 	}
 	s.mu.Lock()
-	s.dirty = false
+	if s.pendingRecompute == nil {
+		s.pendingRecompute = map[string]bool{}
+	}
+	for model := range changed {
+		s.pendingRecompute[model] = true
+	}
+	pending := make([]string, 0, len(s.pendingRecompute))
+	for model := range s.pendingRecompute {
+		pending = append(pending, model)
+	}
 	s.mu.Unlock()
 	if !firstSync {
-		for model := range changed {
+		for _, model := range pending {
 			if err := recomputeModelCosts(db, model); err != nil {
 				return err
 			}
 		}
 	}
-	return BackfillUnpriced(db)
+	if err := BackfillUnpriced(db); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.dirty = false
+	s.pendingRecompute = nil
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Service) loadCache() {

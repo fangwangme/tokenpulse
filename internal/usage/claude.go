@@ -38,14 +38,12 @@ type SessionPreservingParser interface {
 
 // ClaudeParser reads Claude Code transcripts.
 type ClaudeParser struct {
-	cursors FileCursorStore
+	cursorBuffer
 }
 
 const claudeParserVersion = "claude-v4"
 
 func NewClaudeParser() *ClaudeParser { return &ClaudeParser{} }
-
-func (p *ClaudeParser) SetFileCursorStore(store FileCursorStore) { p.cursors = store }
 
 func (p *ClaudeParser) Name() string                     { return "claude" }
 func (p *ClaudeParser) ParserVersion() string            { return claudeParserVersion }
@@ -83,20 +81,21 @@ type claudeUsage struct {
 }
 
 func (p *ClaudeParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	positions := map[string]int{}
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
 		var cursors []FileCursor
 		if since != nil {
-			files, cursors = FilterChangedFiles(p.cursors, claudeParserVersion, files)
+			files, cursors = FilterChangedFiles(p.store, claudeParserVersion, files)
 		} else {
 			cursors = FileCursorsFor(files, claudeParserVersion)
 		}
 		for _, msg := range ParseFilesParallel(files, p.parseFile) {
 			upsertClaudeMessage(&all, positions, msg)
 		}
-		SaveParsedFileCursors(p.cursors, cursors)
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil

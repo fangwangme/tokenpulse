@@ -384,7 +384,7 @@ func (c *Cache) Compact(now time.Time) error {
 	if err := db.QueryRow("SELECT value FROM cache_state WHERE key = 'compaction_date'").Scan(&last); err == nil && last == today {
 		return nil
 	}
-	quotaCutoff := now.AddDate(0, 0, -30).Format(time.RFC3339Nano)
+	quotaCutoff := now.UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
 	keeperCutoff := now.AddDate(0, 0, -90).Format(time.RFC3339Nano)
 
 	tx, err := db.Begin()

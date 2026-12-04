@@ -200,7 +200,7 @@ export function KeeperPage() {
                 when={(keeper()!.executions || []).length > 0}
                 fallback={<div class="li"><div class="tx">{t("keeper.none")}</div></div>}
               >
-                <For each={[...keeper()!.executions].reverse()}>
+                <For each={keeper()!.executions}>
                   {(execution, idx) => {
                     const rowKey = () => `${execution.time}-${execution.agent}-${idx()}`;
                     const isOpen = () => Boolean(expanded()[rowKey()]);

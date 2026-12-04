@@ -715,7 +715,9 @@ func (e *Engine) CheckScheduled(snapshots []provider.QuotaSnapshot, now time.Tim
 		if cfg.SessionKeeperEnabled && !e.inFlightLocked(agent) {
 			last := e.State.DailyDate(agent, now.Location())
 			retryAt, retrying := e.State.DailyRetryAfter[agent]
-			if (retrying && !now.Before(retryAt)) || ShouldTriggerDaily(cfg.DailyWakeupTime, last, now) {
+			today := now.Format("2006-01-02")
+			retrying = retrying && e.State.DailyTriggered[agent] == today && !now.Before(retryAt)
+			if retrying || ShouldTriggerDaily(cfg.DailyWakeupTime, last, now) {
 				e.State.DailyTriggered[agent] = now.Format("2006-01-02")
 				e.markLocked(agent, true)
 				e.persistLocked()

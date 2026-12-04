@@ -233,6 +233,7 @@ func (s *Scanner) Run(options Options) error {
 					return err
 				}
 			}
+			usage.CommitParserCursors(result.target.parser, s.Store)
 			continue
 		}
 		ingestStart := time.Now()
@@ -267,6 +268,7 @@ func (s *Scanner) Run(options Options) error {
 				return err
 			}
 		}
+		usage.CommitParserCursors(result.target.parser, s.Store)
 	}
 	if failed == len(results) && len(results) > 0 {
 		return errors.New("every usage source failed to parse; see the per-source errors in /api/state")

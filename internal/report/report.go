@@ -130,9 +130,11 @@ type Service struct {
 	Now    func() time.Time
 
 	dbOnce          sync.Once
+	dbMu            sync.Mutex
 	db              *sql.DB
 	dbErr           error
 	mu              sync.Mutex
+	generation      uint64
 	cache           map[string]cacheEntry
 	order           []string
 	scanTime        int64
@@ -152,19 +154,25 @@ func NewService(dbPath string) *Service {
 
 func (s *Service) open() (*sql.DB, error) {
 	s.dbOnce.Do(func() {
-		s.db, s.dbErr = sql.Open("sqlite", "file:"+s.DBPath+"?mode=ro&_pragma=busy_timeout(5000)")
-		if s.dbErr == nil {
-			s.db.SetMaxOpenConns(4)
+		db, err := sql.Open("sqlite", "file:"+s.DBPath+"?mode=ro&_pragma=busy_timeout(5000)")
+		if err == nil {
+			db.SetMaxOpenConns(4)
 		}
+		s.dbMu.Lock()
+		s.db, s.dbErr = db, err
+		s.dbMu.Unlock()
 	})
-	return s.db, s.dbErr
+	s.dbMu.Lock()
+	db, err := s.db, s.dbErr
+	s.dbMu.Unlock()
+	return db, err
 }
 
 // Close releases the shared read handle.
 func (s *Service) Close() error {
-	s.mu.Lock()
+	s.dbMu.Lock()
 	db := s.db
-	s.mu.Unlock()
+	s.dbMu.Unlock()
 	if db == nil {
 		return nil
 	}
@@ -175,6 +183,7 @@ func (s *Service) Close() error {
 func (s *Service) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.generation++
 	s.cache = map[string]cacheEntry{}
 	s.order = nil
 	s.scannedAtLoaded = false
@@ -197,9 +206,12 @@ func (s *Service) cacheGet(key string) (any, bool) {
 	return entry.value, true
 }
 
-func (s *Service) cachePut(key string, value any) {
+func (s *Service) cachePut(key string, value any, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.generation != generation {
+		return
+	}
 	if _, ok := s.cache[key]; ok {
 		s.cache[key] = cacheEntry{value}
 		return
@@ -214,29 +226,33 @@ func (s *Service) cachePut(key string, value any) {
 
 // metadata returns the in-memory scan time and first day, loading them once
 // per invalidation so cache hits never open SQLite.
-func (s *Service) metadata(agents []string) (int64, *string, error) {
+func (s *Service) metadata(agents []string) (int64, *string, uint64, error) {
 	key := strings.Join(agents, ",")
 	s.mu.Lock()
 	if s.scannedAtLoaded {
 		if first, ok := s.firstDays[key]; ok {
 			scannedAt := s.scanTime
+			generation := s.generation
 			s.mu.Unlock()
-			return scannedAt, first, nil
+			return scannedAt, first, generation, nil
 		}
 	}
+	generation := s.generation
 	s.mu.Unlock()
 	db, err := s.open()
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, generation, err
 	}
 	scannedAt := s.scannedAtFrom(db)
 	first := s.firstDay(db, agents)
 	s.mu.Lock()
-	s.scanTime = scannedAt
-	s.scannedAtLoaded = true
-	s.firstDays[key] = first
+	if s.generation == generation {
+		s.scanTime = scannedAt
+		s.scannedAtLoaded = true
+		s.firstDays[key] = first
+	}
 	s.mu.Unlock()
-	return scannedAt, first, nil
+	return scannedAt, first, generation, nil
 }
 
 func (s *Service) scannedAtFrom(db *sql.DB) int64 {
@@ -401,7 +417,7 @@ func (s *Service) Report(params Params) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	scannedAt, first, err := s.metadata(agents)
+	scannedAt, first, generation, err := s.metadata(agents)
 	if err != nil {
 		return Report{}, err
 	}
@@ -454,7 +470,7 @@ func (s *Service) Report(params Params) (Report, error) {
 		report.PricesAvailable = pricesAvailable(db)
 		report.Comparison = comparisonFor(db, agents, from, to, first, s.Now(), params.Preset)
 	}
-	s.cachePut(key, report)
+	s.cachePut(key, report, generation)
 	return cloneReport(report), nil
 }
 

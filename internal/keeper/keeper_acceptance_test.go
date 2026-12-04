@@ -74,17 +74,21 @@ func TestAcceptanceTimeoutKillsChildProcessGroup(t *testing.T) {
 	t.Fatalf("orphan child process %d survived Keeper command timeout", pid)
 }
 
-func TestAcceptanceDailyFailureAllowsRetry(t *testing.T) {
-	dir := t.TempDir()
+func dailyRetryTestConfig(wakeup string) config.KeeperConfig {
 	cfg := config.Default().Keeper
 	cfg.Enabled = true
 	for name, agent := range cfg.Agents {
 		agent.SessionKeeperEnabled = name == "claude"
 		agent.WeeklyKeeperEnabled = false
-		agent.DailyWakeupTime = "10:30"
+		agent.DailyWakeupTime = wakeup
 		cfg.Agents[name] = agent
 	}
-	engine := NewEngine(cfg, filepath.Join(dir, "keeper_state.json"))
+	return cfg
+}
+
+func TestAcceptanceDailyFailureAllowsRetry(t *testing.T) {
+	dir := t.TempDir()
+	engine := NewEngine(dailyRetryTestConfig("10:30"), filepath.Join(dir, "keeper_state.json"))
 
 	firstTime := time.Date(2026, 11, 25, 10, 35, 0, 0, time.Local)
 	reqs := engine.CheckScheduled(nil, firstTime)
@@ -103,5 +107,32 @@ func TestAcceptanceDailyFailureAllowsRetry(t *testing.T) {
 	retryReqs := engine.CheckScheduled(nil, laterTime)
 	if len(retryReqs) != 1 || retryReqs[0].Agent != "claude" || retryReqs[0].Trigger != TriggerDaily {
 		t.Fatalf("retry daily requests after failure = %+v, want 1 claude daily retry", retryReqs)
+	}
+}
+
+func TestAcceptanceDailyRetryDoesNotCrossMidnight(t *testing.T) {
+	dir := t.TempDir()
+	engine := NewEngine(dailyRetryTestConfig("23:45"), filepath.Join(dir, "keeper_state.json"))
+
+	firstTime := time.Date(2026, 11, 25, 23, 50, 0, 0, time.Local)
+	reqs := engine.CheckScheduled(nil, firstTime)
+	if len(reqs) != 1 || reqs[0].Agent != "claude" || reqs[0].Trigger != TriggerDaily {
+		t.Fatalf("initial daily requests = %+v, want 1 claude daily request", reqs)
+	}
+	engine.Finish(reqs[0], ExecutionRecord{
+		Agent:     "claude",
+		Trigger:   TriggerDaily,
+		Timestamp: firstTime,
+		Success:   false,
+	})
+
+	afterMidnight := time.Date(2026, 11, 26, 0, 5, 0, 0, time.Local)
+	if retryReqs := engine.CheckScheduled(nil, afterMidnight); len(retryReqs) != 0 {
+		t.Fatalf("retry crossed midnight: %+v", retryReqs)
+	}
+	nextDay := time.Date(2026, 11, 26, 23, 50, 0, 0, time.Local)
+	nextReqs := engine.CheckScheduled(nil, nextDay)
+	if len(nextReqs) != 1 || nextReqs[0].Agent != "claude" || nextReqs[0].Trigger != TriggerDaily {
+		t.Fatalf("next day daily requests = %+v, want 1 claude daily request", nextReqs)
 	}
 }
