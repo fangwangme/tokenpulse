@@ -163,7 +163,6 @@ func (m *model) drawQuotaCard(c *canvas, area rect, snapshot provider.QuotaSnaps
 	if len(windows) > maxWindows {
 		windows = windows[:maxWindows]
 		tags = tags[:maxWindows]
-		blocked = blocked[:maxWindows]
 	}
 
 	displayMode := cfg.Display.QuotaDisplayMode

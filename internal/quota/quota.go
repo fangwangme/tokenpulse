@@ -94,11 +94,8 @@ func Blocked(windows []provider.RateWindow) []bool {
 		if window.UsedPercent >= 100 || window.PeriodMs == nil {
 			continue
 		}
-		for otherIndex, other := range windows {
-			if otherIndex == index || other.Family != window.Family || other.UsedPercent < 100 || other.PeriodMs == nil {
-				continue
-			}
-			if *other.PeriodMs > *window.PeriodMs {
+		for _, other := range windows {
+			if other.Family == window.Family && other.UsedPercent >= 100 && other.PeriodMs != nil && *other.PeriodMs > *window.PeriodMs {
 				blocked[index] = true
 				break
 			}
