@@ -75,11 +75,14 @@ color reads as "quota available" at first glance. Such a window is blocked.
 
 Within one snapshot and one group (the same `family`; windows without a family
 form one group, as in "Order"), a window is blocked when its own `usedPercent`
-is below 100 and another window in the same group whose known `periodMs` is
-strictly longer has `usedPercent` ≥ 100. Windows with unknown `periodMs`
-neither block nor are blocked, equal periods never block each other, and one
-group never affects another or another provider. An exhausted 5-hour window
-blocks nothing: the longer window still has quota and is not misleading.
+is below 99.5 and another window in the same group whose known `periodMs` is
+strictly longer has `usedPercent` ≥ 99.5. The threshold is the rounding
+boundary both surfaces show as 100% used or 0% remaining, so a window that
+looks used up blocks the shorter windows even when the provider reports a
+fraction below 100. Windows with unknown `periodMs` neither block nor are
+blocked, equal periods never block each other, and one group never affects
+another or another provider. An exhausted 5-hour window blocks nothing longer:
+the longer window still has quota and is not misleading.
 
 A blocked window draws its gauge fill, its percentage figure and its pace text
 in the theme's muted color instead of the status color: on the web the fill

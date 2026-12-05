@@ -35,3 +35,10 @@ test("groups are isolated by family", () => {
   );
   assert.deepEqual(quotaBlocked([w(undefined, 100, 168), w("Opus", 20, 5)]), [false, false]);
 });
+
+test("windows rounding to 100% used block shorter windows", () => {
+  assert.deepEqual(quotaBlocked([w(undefined, 40, 5), w(undefined, 99.8796, 168)]), [true, false]);
+  assert.deepEqual(quotaBlocked([w(undefined, 40, 5), w(undefined, 99.5, 168)]), [true, false]);
+  assert.deepEqual(quotaBlocked([w(undefined, 40, 5), w(undefined, 99.4, 168)]), [false, false]);
+  assert.deepEqual(quotaBlocked([w(undefined, 99.6, 5), w(undefined, 100, 168)]), [false, false]);
+});
