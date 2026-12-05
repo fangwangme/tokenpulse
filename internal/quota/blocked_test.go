@@ -45,6 +45,18 @@ func TestBlocked(t *testing.T) {
 		{"family-less exhausted weekly does not reach a family group",
 			[]provider.RateWindow{w("", 100, period(168)), w("Opus", 20, period(5))},
 			[]bool{false, false}},
+		{"weekly rounding to 100 blocks 5h",
+			[]provider.RateWindow{w("", 40, period(5)), w("", 99.8796, period(168))},
+			[]bool{true, false}},
+		{"weekly at the rounding boundary blocks 5h",
+			[]provider.RateWindow{w("", 40, period(5)), w("", 99.5, period(168))},
+			[]bool{true, false}},
+		{"weekly below the rounding boundary blocks nothing",
+			[]provider.RateWindow{w("", 40, period(5)), w("", 99.4, period(168))},
+			[]bool{false, false}},
+		{"window at the rounding boundary is not blocked",
+			[]provider.RateWindow{w("", 99.6, period(5)), w("", 100, period(168))},
+			[]bool{false, false}},
 	}
 	for _, tc := range cases {
 		if got := Blocked(tc.windows); !reflect.DeepEqual(got, tc.want) {

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.9] - 2026-12-05
+
+### Fixed
+- **Quota windows**: a long window that displays 100% used (or 0% remaining) now counts as used up when muting shorter windows in the same family group, so a provider-reported value just below 100 no longer leaves the shorter window looking available.
+
 ## [0.8.8] - 2026-12-05
 
 ### Fixed

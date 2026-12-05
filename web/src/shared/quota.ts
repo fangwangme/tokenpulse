@@ -55,12 +55,12 @@ export interface QuotaBlockedWindowInput {
 export function quotaBlocked(windows: QuotaBlockedWindowInput[]): boolean[] {
   return windows.map(
     (w) =>
-      w.usedPercent < 100 &&
+      w.usedPercent < 99.5 &&
       w.periodMs !== null &&
       windows.some(
         (o) =>
           (o.family ?? "") === (w.family ?? "") &&
-          o.usedPercent >= 100 &&
+          o.usedPercent >= 99.5 &&
           o.periodMs !== null &&
           o.periodMs > w.periodMs!
       )
