@@ -347,6 +347,35 @@ func TestCatalogCacheRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSyncPeriodsUpdatesOnlySetFlagsInPlace(t *testing.T) {
+	db := testCatalogDB(t)
+	service := fixedService(t)
+	if _, err := db.Exec(`INSERT INTO model_price_periods
+        (model, effective_from, input_rate, output_rate, cache_read_rate, cache_write_rate,
+         cache_read_set, cache_write_set, tier, source)
+        VALUES ('m', '0000-01-01', 1, 2, 0, 0, 0, 0, 'official-global', 'x')`); err != nil {
+		t.Fatal(err)
+	}
+	service.Catalog = map[string]Price{"m": {
+		Input: 1, Output: 2, CacheReadSet: true, CacheWriteSet: true,
+		Tier: "official-global", Source: "x",
+	}}
+	changed, err := service.SyncPeriods(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed["m"] {
+		t.Fatal("flag-only change was not reported")
+	}
+	periods, err := LoadPeriods(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(periods) != 1 || periods[0].From != "0000-01-01" || !periods[0].CacheReadSet || !periods[0].CacheWriteSet {
+		t.Fatalf("periods = %+v", periods)
+	}
+}
+
 // A later price sync must not borrow another model's period when it recomputes
 // one model's history.
 func TestRecomputeModelCostsUsesItsOwnPeriod(t *testing.T) {

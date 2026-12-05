@@ -18,8 +18,6 @@ func Canonical(modelID string) string {
 
 var spellingReplacer = strings.NewReplacer(".", "-", "_", "-", " ", "-")
 
-// normalize applies the spelling rules while keeping `-preview`, which
-// Canonical drops later.
 func normalize(modelID string) string {
 	normalized := strings.ToLower(strings.TrimSpace(modelID))
 	if stripped, ok := stripDateSuffix(normalized); ok {

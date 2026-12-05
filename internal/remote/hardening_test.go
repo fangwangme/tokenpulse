@@ -176,6 +176,44 @@ func waitForWebSocketClient(t *testing.T, server *Server) {
 	t.Fatal("websocket was not registered")
 }
 
+func TestStateStoreDetectsSameSizeEditWithSameMtime(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStateStore(dir)
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := "0"
+	if strings.HasPrefix(state.Token, "0") {
+		replacement = "1"
+	}
+	edited := strings.Replace(string(content), state.Token, replacement+state.Token[1:], 1)
+	if len(edited) != len(content) {
+		t.Fatal("edited state must have the same size")
+	}
+	info, err := os.Stat(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(store.Path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Token != replacement+state.Token[1:] {
+		t.Fatalf("token = %q, want the edited token", loaded.Token)
+	}
+}
+
 func TestStateStoreRejectsCorruptFileAndCapsSessions(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStateStore(dir)

@@ -196,7 +196,7 @@ export function loadState(): Promise<void> {
   return run;
 }
 
-interface RefreshResult {
+export interface RefreshResult {
   accepted: boolean;
   throttled: boolean;
   retryAfter: number;
@@ -307,23 +307,25 @@ function mapQuota(raw: RawQuota): QuotaProviderState[] {
   });
 }
 
-let quotaInFlight: Promise<void> | null = null;
+let quotaInFlight: Promise<RefreshResult | null> | null = null;
 let quotaLoads = 0;
 
-async function performQuotaLoad(refresh: boolean, auto = false): Promise<void> {
+async function performQuotaLoad(refresh: boolean, auto = false): Promise<RefreshResult | null> {
+  let result: RefreshResult | null = null;
   if (refresh) {
-    const res = await requestRefresh({ usage: false, quota: true }, auto);
-    if (res.throttled && !res.accepted && state.quotaSnapshots.length > 0) {
-      return;
+    result = await requestRefresh({ usage: false, quota: true }, auto);
+    if (result.throttled && !result.accepted && state.quotaSnapshots.length > 0) {
+      return result;
     }
   }
   const raw = await api<RawQuota>("/api/quota");
   const providers = mapQuota(raw);
   state.quotaSnapshots = providers;
   if (raw.fetchedAt) state.quotaUpdated = raw.fetchedAt;
+  return result;
 }
 
-export function loadQuota(refresh = false, auto = false): Promise<void> {
+export function loadQuota(refresh = false, auto = false): Promise<RefreshResult | null> {
   if (!refresh && quotaInFlight) return quotaInFlight;
   quotaLoads += 1;
   state.quotaLoading = true;
@@ -340,7 +342,7 @@ export function loadQuota(refresh = false, auto = false): Promise<void> {
   return run;
 }
 
-export async function fetchQuota(refresh = false, auto = false): Promise<void> {
+export async function fetchQuota(refresh = false, auto = false): Promise<RefreshResult | null> {
   return loadQuota(refresh, auto);
 }
 

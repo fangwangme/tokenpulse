@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-// Protects quota-providers.md "History compaction": aged raw rows roll up into
-// daily summaries and are pruned, while recent rows stay.
 func TestCompactQuotaCutoffUsesUTC(t *testing.T) {
 	dir := t.TempDir()
 	cache := NewCache(dir)

@@ -35,18 +35,39 @@ export function QuotaPage() {
   const isLoading = () => !state.configReady || state.quotaLoading || refreshing();
   const autoRefreshMs = scanIntervalToMs("off");
   let lastAutoAttempt = 0;
+  let autoRefreshPending = false;
 
   const checkStaleRefresh = () => {
     if (!state.connected || !state.configReady || !state.quotaEnabled) return;
     if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
     if (isLoading()) return;
     const auto = state.usageScanInterval === "off";
-    const staleMs = auto ? autoRefreshMs : scanIntervalToMs(state.usageScanInterval) + 30_000;
     const nowMs = Date.now();
+    if (auto) {
+      if (autoRefreshPending) return;
+      if (lastAutoAttempt === 0 && state.quotaUpdated !== null) lastAutoAttempt = state.quotaUpdated;
+      if (nowMs - lastAutoAttempt < autoRefreshMs) return;
+      autoRefreshPending = true;
+      const started = nowMs;
+      void fetchQuota(true, true)
+        .then((res) => {
+          if (res && res.throttled && !res.accepted) {
+            lastAutoAttempt = started - autoRefreshMs + Math.max(1, res.retryAfter) * 1000;
+          } else {
+            lastAutoAttempt = started;
+          }
+        })
+        .catch(() => {
+          lastAutoAttempt = started;
+        })
+        .finally(() => {
+          autoRefreshPending = false;
+        });
+      return;
+    }
+    const staleMs = scanIntervalToMs(state.usageScanInterval) + 30_000;
     if (state.quotaUpdated === null || nowMs - state.quotaUpdated > staleMs) {
-      if (auto && nowMs - lastAutoAttempt < autoRefreshMs) return;
-      lastAutoAttempt = nowMs;
-      void fetchQuota(auto, true);
+      void fetchQuota(false, true);
     }
   };
 

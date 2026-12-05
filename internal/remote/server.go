@@ -1343,7 +1343,7 @@ func (w *gzipResponseWriter) WriteHeader(status int) {
 		return
 	}
 	w.wroteHeader = true
-	if compressible(w.Header().Get("Content-Type")) {
+	if status != http.StatusPartialContent && compressible(w.Header().Get("Content-Type")) {
 		w.compressing = true
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
@@ -1373,7 +1373,8 @@ func (w *gzipResponseWriter) close() {
 
 func gzipHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1396,9 +1397,6 @@ func compressible(contentType string) bool {
 func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		close(s.stop)
-		if s.Runtime != nil {
-			s.Runtime.Stop()
-		}
 		s.mu.Lock()
 		httpSrv := s.httpServer
 		unixSrv := s.unixServer
@@ -1410,6 +1408,9 @@ func (s *Server) Shutdown() {
 		}
 		if unixSrv != nil {
 			_ = unixSrv.Shutdown(ctx)
+		}
+		if s.Runtime != nil {
+			s.Runtime.Stop()
 		}
 		if s.logWriter != nil {
 			_ = s.logWriter.Close()

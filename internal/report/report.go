@@ -171,15 +171,15 @@ func (s *Service) open() (*sql.DB, error) {
 	return db, err
 }
 
-// Close releases the shared read handle.
 func (s *Service) Close() error {
 	s.dbMu.Lock()
-	db := s.db
-	s.dbMu.Unlock()
-	if db == nil {
+	defer s.dbMu.Unlock()
+	if s.db == nil {
 		return nil
 	}
-	return db.Close()
+	err := s.db.Close()
+	s.db = nil
+	return err
 }
 
 // Clear drops every cached report; a scan, reprice or rebuild calls it.
@@ -227,8 +227,6 @@ func (s *Service) cachePut(key string, value any, generation uint64) {
 	s.cache[key] = cacheEntry{value}
 }
 
-// metadata returns the in-memory scan time and first day, loading them once
-// per invalidation so cache hits never open SQLite.
 func (s *Service) metadata(agents []string) (int64, *string, uint64, error) {
 	key := strings.Join(agents, ",")
 	s.mu.Lock()
@@ -268,7 +266,6 @@ func (s *Service) scannedAtFrom(db *sql.DB) int64 {
 	return ms
 }
 
-// ScannedAtValue returns the recorded last-scan time.
 func (s *Service) ScannedAtValue() (int64, error) {
 	db, err := s.open()
 	if err != nil {

@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -170,6 +171,33 @@ func TestAcceptanceDailyRetryDoesNotCrossMidnight(t *testing.T) {
 	if len(nextReqs) != 1 || nextReqs[0].Agent != "claude" || nextReqs[0].Trigger != TriggerDaily {
 		t.Fatalf("next day daily requests = %+v, want 1 claude daily request", nextReqs)
 	}
+}
+
+func TestAcceptanceTimeoutReturnsWhenGrandchildHoldsPipes(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is unavailable")
+	}
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	command := "setsid sh -c 'echo $$ > " + pidFile + "; sleep 30' & wait"
+	started := time.Now()
+	ok, _, _ := runCommand(command, 100*time.Millisecond)
+	if ok {
+		t.Fatal("expected the command to time out")
+	}
+	if elapsed := time.Since(started); elapsed > 15*time.Second {
+		t.Fatalf("timeout path blocked for %s", elapsed)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
 }
 
 func TestAcceptanceWeeklyFailureClearedOnSuccessSurvivesReload(t *testing.T) {

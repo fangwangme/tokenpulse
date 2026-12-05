@@ -18,10 +18,8 @@ import (
 	"github.com/fangwangme/tokenpulse/internal/provider"
 )
 
-// CanonicalSourceSQL maps the runtime Antigravity source names to antigravity.
 const CanonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
 
-// CanonicalSourceRankSQL sorts a canonical antigravity row before its legacy variants.
 const CanonicalSourceRankSQL = "CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END"
 
 func canonicalSourceName(source string) string {
@@ -36,11 +34,8 @@ func canonicalSourceName(source string) string {
 const refreshSlackDays = 1
 const fallbackLookbackDays = 2
 
-// PriceCacheSetMigrationKey marks stored price periods whose cache-rate set
-// flags still need a one-time backfill from the pricing cache.
 const PriceCacheSetMigrationKey = "price_cache_set_migration"
 
-// ErrSchemaOutdated is returned instead of a raw SQLite missing-table error.
 var ErrSchemaOutdated = errors.New("usage database schema is outdated; run `tokenpulse` once without --no-scan or restart serve to finish the migration")
 
 // CostFunc returns a message's price under the current catalog. priced=false
@@ -59,7 +54,6 @@ func NewStore(path string) *Store { return &Store{Path: path} }
 // changes, so a report never waits behind a running scan.
 func NewReadOnlyStore(path string) *Store { return &Store{Path: path, readOnly: true} }
 
-// EnsureSchema applies the current ledger schema to an existing database.
 func EnsureSchema(path string) error {
 	db, err := NewStore(path).Open()
 	if err != nil {
@@ -68,7 +62,6 @@ func EnsureSchema(path string) error {
 	return db.Close()
 }
 
-// CheckReportSchema rejects a ledger that predates the report tables.
 func CheckReportSchema(db *sql.DB) error {
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
@@ -575,7 +568,6 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, name, time.Now().UTC().F
 	return err
 }
 
-// LoadFileCursors returns the stored cursors for one parser version.
 func (s *Store) LoadFileCursors(parserVersion string) (map[string]FileCursor, error) {
 	db, err := s.Open()
 	if err != nil {
@@ -598,7 +590,6 @@ func (s *Store) LoadFileCursors(parserVersion string) (map[string]FileCursor, er
 	return out, rows.Err()
 }
 
-// SaveFileCursors records changed files after a parse.
 func (s *Store) SaveFileCursors(cursors []FileCursor) error {
 	if len(cursors) == 0 {
 		return nil
@@ -1090,8 +1081,6 @@ WHERE source IN ('antigravity', 'antigravity-cli', 'antigravity-desktop', 'antig
 	return err
 }
 
-// refreshCanonicalModelIDs re-derives the stored canonical id when the
-// normalization version changes.
 func refreshCanonicalModelIDs(db *sql.DB) error {
 	if canonicalModelIDsCurrent(db) {
 		return nil

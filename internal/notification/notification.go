@@ -35,8 +35,6 @@ func NotifyQuotaRestored(level config.NotificationLevel, sound string, events []
 	notifyQuotaRestored(level, sound, events, os.Stdout, true)
 }
 
-// NotifyQuotaRestoredQuiet announces a batch without writing terminal control
-// bytes; the TUI and headless serve use it so they never corrupt stdout.
 func NotifyQuotaRestoredQuiet(level config.NotificationLevel, sound string, events []Recovery) {
 	notifyQuotaRestored(level, sound, events, io.Discard, false)
 }
@@ -68,7 +66,6 @@ func Summarize(events []Recovery) string {
 	}
 }
 
-// PlayAlertSoundQuiet plays a sound without writing to stdout.
 func PlayAlertSoundQuiet(sound string) {
 	playAlertSound(sound, io.Discard, false)
 }

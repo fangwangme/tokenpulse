@@ -68,6 +68,43 @@ prompt = "Hi"
 	}
 }
 
+func TestLoadDetectsSameSizeEditWithSameMtime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	dark := []byte("version = 6\n\n[display]\ntheme = \"dark\"\n")
+	auto := []byte("version = 6\n\n[display]\ntheme = \"auto\"\n")
+	if len(dark) != len(auto) {
+		t.Fatal("test files must have the same size")
+	}
+	if err := os.WriteFile(path, dark, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewWithPath(path)
+	cfg, err := manager.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Display.Theme != ThemeDark {
+		t.Fatalf("initial theme = %q", cfg.Display.Theme)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, auto, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = manager.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Display.Theme != ThemeAuto {
+		t.Fatalf("edited theme = %q, want auto", cfg.Display.Theme)
+	}
+}
+
 // Protects config.md "Config": a file that does not parse is never replaced.
 func TestInvalidFileIsNeverOverwritten(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")

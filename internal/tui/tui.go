@@ -83,14 +83,16 @@ type model struct {
 	eventCancel func()
 	webBusy     bool
 
-	status          string
-	statusLevel     int
-	statusAt        time.Time
-	toast           string
-	toastAt         time.Time
-	refreshedAt     time.Time
-	lastAutoRequest time.Time
-	recovery        *recoveryState
+	status            string
+	statusLevel       int
+	statusAt          time.Time
+	toast             string
+	toastAt           time.Time
+	refreshedAt       time.Time
+	lastAutoRequest   time.Time
+	autoRefreshSentAt time.Time
+	autoRefreshActive bool
+	recovery          *recoveryState
 
 	preset     string
 	basePreset string
@@ -821,8 +823,10 @@ func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
 			m.lastAutoRequest = time.UnixMilli(msg.status.ScannedAt)
 		}
 	}
-	if m.configValue().Display.AutoRefreshSecs == 0 && time.Since(m.lastAutoRequest) >= rt.AutoRefreshInterval {
-		m.lastAutoRequest = time.Now()
+	if m.configValue().Display.AutoRefreshSecs == 0 && !m.autoRefreshActive &&
+		time.Since(m.lastAutoRequest) >= rt.AutoRefreshInterval {
+		m.autoRefreshActive = true
+		m.autoRefreshSentAt = time.Now()
 		cmds = append(cmds, m.autoRefreshCmd())
 	}
 	cmds = append(cmds, m.statusPollCmd())
@@ -992,6 +996,17 @@ func (m *model) handleModelDetail(msg modelDetailMsg) (tea.Model, tea.Cmd) {
 
 func (m *model) handleRefresh(msg refreshMsg) tea.Cmd {
 	theme := m.themeCheckCmd()
+	if msg.auto {
+		m.autoRefreshActive = false
+		if msg.err != nil {
+			m.lastAutoRequest = m.autoRefreshSentAt
+		} else if msg.result.Throttled && !msg.result.Accepted {
+			retry := time.Duration(msg.result.RetryAfter) * time.Second
+			m.lastAutoRequest = m.autoRefreshSentAt.Add(-rt.AutoRefreshInterval + retry)
+		} else {
+			m.lastAutoRequest = m.autoRefreshSentAt
+		}
+	}
 	if msg.err != nil {
 		if !msg.auto {
 			m.setStatus("Refresh: "+msg.err.Error(), 2)

@@ -370,9 +370,6 @@ func errorText(err error) string {
 	return err.Error()
 }
 
-// Compact rolls aged history into daily and monthly summaries. It runs at most
-// once per local day and keeps 30 days of raw quota history and 90 days of raw
-// keeper executions.
 func (c *Cache) Compact(now time.Time) error {
 	db, err := c.open()
 	if err != nil {

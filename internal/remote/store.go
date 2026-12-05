@@ -34,8 +34,7 @@ type StateStore struct {
 	Path string
 	mu   sync.Mutex
 
-	mtime    time.Time
-	size     int64
+	sum      [sha256.Size]byte
 	cached   State
 	hasCache bool
 }
@@ -65,12 +64,12 @@ func (s *StateStore) Load() (State, error) {
 }
 
 func (s *StateStore) loadLocked() (State, error) {
-	info, statErr := os.Stat(s.Path)
-	if statErr == nil && s.hasCache && s.mtime.Equal(info.ModTime()) && s.size == info.Size() {
-		return cloneState(s.cached), nil
-	}
 	content, err := os.ReadFile(s.Path)
 	if err == nil {
+		sum := sha256.Sum256(content)
+		if s.hasCache && s.sum == sum {
+			return cloneState(s.cached), nil
+		}
 		var state State
 		if err := json.Unmarshal(content, &state); err != nil {
 			return State{}, fmt.Errorf("remote state is corrupt: %w", err)
@@ -78,12 +77,9 @@ func (s *StateStore) loadLocked() (State, error) {
 		if state.Token == "" {
 			return State{}, errors.New("remote state has no token")
 		}
-		if statErr == nil {
-			s.mtime = info.ModTime()
-			s.size = info.Size()
-			s.cached = cloneState(state)
-			s.hasCache = true
-		}
+		s.sum = sum
+		s.cached = cloneState(state)
+		s.hasCache = true
 		return state, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -133,12 +129,9 @@ func (s *StateStore) saveLocked(state State) error {
 	if err := os.Rename(name, s.Path); err != nil {
 		return err
 	}
-	if info, err := os.Stat(s.Path); err == nil {
-		s.mtime = info.ModTime()
-		s.size = info.Size()
-		s.cached = cloneState(state)
-		s.hasCache = true
-	}
+	s.sum = sha256.Sum256(data)
+	s.cached = cloneState(state)
+	s.hasCache = true
 	if directoryFile, err := os.Open(directory); err == nil {
 		_ = directoryFile.Sync()
 		_ = directoryFile.Close()

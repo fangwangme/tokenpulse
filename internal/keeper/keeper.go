@@ -83,13 +83,12 @@ func dailyRetryDelay(attempt int) time.Duration {
 	}
 }
 
-// FormatCommand substitutes {model} and {prompt} as shell-quoted tokens.
 func FormatCommand(template, model, prompt string) string {
-	out := replacePlaceholder(template, "{model}", shellQuote(model))
-	return replacePlaceholder(out, "{prompt}", shellQuote(prompt))
+	out := replacePlaceholder(template, "{model}", model)
+	return replacePlaceholder(out, "{prompt}", prompt)
 }
 
-func replacePlaceholder(template, placeholder, quoted string) string {
+func replacePlaceholder(template, placeholder, value string) string {
 	var b strings.Builder
 	for {
 		index := strings.Index(template, placeholder)
@@ -98,26 +97,45 @@ func replacePlaceholder(template, placeholder, quoted string) string {
 			return b.String()
 		}
 		b.WriteString(template[:index])
-		before := byte(0)
-		if index > 0 {
-			before = template[index-1]
+		switch quoteAt(template, index) {
+		case '\'':
+			b.WriteString(strings.ReplaceAll(value, "'", `'\''`))
+		case '"':
+			b.WriteString(doubleQuoteEscape(value))
+		default:
+			b.WriteString(shellQuote(value))
 		}
-		end := index + len(placeholder)
-		after := byte(0)
-		if end < len(template) {
-			after = template[end]
-		}
-		if (before == '"' && after == '"') || (before == '\'' && after == '\'') {
-			current := b.String()
-			b.Reset()
-			b.WriteString(current[:len(current)-1])
-			b.WriteString(quoted)
-			template = template[end+1:]
-			continue
-		}
-		b.WriteString(quoted)
-		template = template[end:]
+		template = template[index+len(placeholder):]
 	}
+}
+
+func quoteAt(template string, end int) byte {
+	var quote byte
+	for i := 0; i < end; i++ {
+		switch template[i] {
+		case '\\':
+			if quote != '\'' && i+1 < end {
+				i++
+			}
+		case '\'':
+			if quote == 0 {
+				quote = '\''
+			} else if quote == '\'' {
+				quote = 0
+			}
+		case '"':
+			if quote == 0 {
+				quote = '"'
+			} else if quote == '"' {
+				quote = 0
+			}
+		}
+	}
+	return quote
+}
+
+func doubleQuoteEscape(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(value)
 }
 
 func shellQuote(value string) string {
@@ -581,6 +599,7 @@ func (e *Engine) Execute(request Request) ExecutionRecord {
 func runCommand(command string, timeout time.Duration) (bool, *int, string) {
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Stdin = nil
+	cmd.WaitDelay = pingKillGrace
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -608,7 +627,10 @@ func runCommand(command string, timeout time.Duration) (bool, *int, string) {
 		case <-done:
 		case <-time.After(pingKillGrace):
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-done
+			select {
+			case <-done:
+			case <-time.After(pingKillGrace):
+			}
 		}
 		return false, nil, fmt.Sprintf("Execution timed out after %ds", int(timeout.Seconds()))
 	}
@@ -720,7 +742,6 @@ func (e *Engine) UpdateConfig(cfg config.KeeperConfig) {
 	e.mu.Unlock()
 }
 
-// InFlightAgent reports whether the agent or one of its quota groups is running.
 func (e *Engine) InFlightAgent(agent string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()

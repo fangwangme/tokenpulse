@@ -2,7 +2,6 @@ package usage
 
 import "os"
 
-// FileCursor is one append-only source file's last parsed state.
 type FileCursor struct {
 	Path          string
 	MtimeNs       int64
@@ -11,13 +10,11 @@ type FileCursor struct {
 	ParserVersion string
 }
 
-// FileCursorStore persists per-file parse cursors.
 type FileCursorStore interface {
 	LoadFileCursors(parserVersion string) (map[string]FileCursor, error)
 	SaveFileCursors(cursors []FileCursor) error
 }
 
-// SetFileCursorStore enables incremental file skipping for a parser.
 type SetFileCursorStore interface {
 	SetFileCursorStore(store FileCursorStore)
 }
@@ -63,8 +60,6 @@ func fileCursorFor(path, parserVersion string) (FileCursor, bool) {
 	}, true
 }
 
-// FilterChangedFiles drops files whose size and mtime still match the stored
-// cursor and returns cursors to persist after the kept files are ingested.
 func FilterChangedFiles(store FileCursorStore, parserVersion string, files []string) ([]string, []FileCursor) {
 	if store == nil || len(files) == 0 {
 		return files, nil
@@ -90,8 +85,6 @@ func FilterChangedFiles(store FileCursorStore, parserVersion string, files []str
 	return kept, cursors
 }
 
-// FileCursorsFor builds cursors for a full parse so the next incremental scan
-// can skip these files.
 func FileCursorsFor(files []string, parserVersion string) []FileCursor {
 	cursors := make([]FileCursor, 0, len(files))
 	for _, path := range files {

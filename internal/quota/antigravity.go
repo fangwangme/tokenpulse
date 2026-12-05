@@ -26,6 +26,7 @@ import (
 const (
 	antigravityExpiry = "Antigravity: login expired — open Antigravity to refresh it"
 	agyTimeout        = 15 * time.Second
+	agyKillGrace      = 2 * time.Second
 )
 
 // AntigravityFetcher reads quota from a running language server, the agy CLI,
@@ -358,6 +359,7 @@ func (f *AntigravityFetcher) fetchAgyCLI() *provider.QuotaSnapshot {
 	}
 	cmd := exec.Command("agy", "-p", "/usage", "--output-format", "json")
 	cmd.Stdin = nil
+	cmd.WaitDelay = agyKillGrace
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -376,9 +378,12 @@ func (f *AntigravityFetcher) fetchAgyCLI() *provider.QuotaSnapshot {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(agyKillGrace):
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-done
+			select {
+			case <-done:
+			case <-time.After(agyKillGrace):
+			}
 		}
 		return nil
 	}

@@ -76,20 +76,22 @@ type Runtime struct {
 	Logger          *log.Logger
 	OnQuotaRecovery func(title, body string)
 
-	mu               sync.Mutex
-	snapshots        map[string]provider.QuotaSnapshot
-	quotaErrors      map[string]QuotaError
-	exhausted        map[string]bool
-	lastScannedAt    int64
-	lastFetchedAt    time.Time
-	lastUsageRefresh time.Time
-	lastQuotaRefresh time.Time
-	lastManualUsage  time.Time
-	lastManualQuota  time.Time
-	lastGoodConfig   config.Config
-	running          bool
-	webURL           string
-	webError         string
+	mu                   sync.Mutex
+	snapshots            map[string]provider.QuotaSnapshot
+	quotaErrors          map[string]QuotaError
+	exhausted            map[string]bool
+	lastScannedAt        int64
+	lastFetchedAt        time.Time
+	lastUsageRefresh     time.Time
+	lastQuotaRefresh     time.Time
+	lastManualUsage      time.Time
+	lastManualQuota      time.Time
+	lastAutoUsageRequest time.Time
+	lastAutoQuotaRequest time.Time
+	lastGoodConfig       config.Config
+	running              bool
+	webURL               string
+	webError             string
 
 	firstScan  chan struct{}
 	firstOnce  sync.Once
@@ -149,8 +151,6 @@ func New(dataDir string, manager *config.Manager, scanner *scan.Scanner, managed
 	}, nil
 }
 
-// ConfigSnapshot returns the last valid configuration and the current load
-// error, if any, so a running daemon keeps serving the last good settings.
 func (r *Runtime) ConfigSnapshot() (config.Config, string) {
 	cfg, err := r.Config.Load()
 	r.configMu.Lock()
@@ -251,6 +251,9 @@ func (r *Runtime) Stop() {
 	r.stopMu.Unlock()
 	r.bgWG.Wait()
 	r.execWG.Wait()
+	if r.Report != nil {
+		_ = r.Report.Close()
+	}
 }
 
 // WaitFirstScan blocks until either a persisted scan exists, the first refresh
@@ -371,14 +374,21 @@ func (r *Runtime) requestRefresh(usage, quotaWanted bool, interval time.Duration
 	cfg, _ := r.ConfigSnapshot()
 	quotaWanted = quotaWanted && cfg.Display.RefreshQuota
 	now := time.Now()
+	auto := interval == AutoRefreshInterval
 	r.mu.Lock()
-	lastUsage := r.lastManualUsage
-	if r.lastUsageRefresh.After(lastUsage) {
-		lastUsage = r.lastUsageRefresh
-	}
-	lastQuota := r.lastManualQuota
-	if r.lastQuotaRefresh.After(lastQuota) {
-		lastQuota = r.lastQuotaRefresh
+	var lastUsage, lastQuota time.Time
+	if auto {
+		lastUsage = r.lastAutoUsageRequest
+		lastQuota = r.lastAutoQuotaRequest
+	} else {
+		lastUsage = r.lastManualUsage
+		if r.lastUsageRefresh.After(lastUsage) {
+			lastUsage = r.lastUsageRefresh
+		}
+		lastQuota = r.lastManualQuota
+		if r.lastQuotaRefresh.After(lastQuota) {
+			lastQuota = r.lastQuotaRefresh
+		}
 	}
 	allowUsage, allowQuota, retryAfter := refreshGate(now, lastUsage, lastQuota, usage, quotaWanted, interval)
 	scannedAt := r.lastScannedAt
@@ -390,11 +400,20 @@ func (r *Runtime) requestRefresh(usage, quotaWanted bool, interval time.Duration
 		performed := r.refresh(refreshFlags{usage: allowUsage, quota: allowQuota}, now)
 		done := time.Now()
 		r.mu.Lock()
-		if performed.usage {
-			r.lastManualUsage = done
-		}
-		if performed.quota {
-			r.lastManualQuota = done
+		if auto {
+			if performed.usage {
+				r.lastAutoUsageRequest = now
+			}
+			if performed.quota {
+				r.lastAutoQuotaRequest = now
+			}
+		} else {
+			if performed.usage {
+				r.lastManualUsage = done
+			}
+			if performed.quota {
+				r.lastManualQuota = done
+			}
 		}
 		scannedAt = r.lastScannedAt
 		fetchedAt = r.lastFetchedAt

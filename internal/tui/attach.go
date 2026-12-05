@@ -38,18 +38,23 @@ func newInProcess(opts Options, lock *rt.Lock, initialRefresh, autoRefresh bool)
 		}
 	}
 	var logger *log.Logger
+	var logFile *os.File
 	if opts.Debug && opts.Scanner != nil {
 		logDir := filepath.Join(opts.DataDir, "log")
 		_ = os.MkdirAll(logDir, 0o755)
 		file, err := os.OpenFile(filepath.Join(logDir, "tokenpulse-"+time.Now().Format("2006-01-02")+".log"),
 			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err == nil {
+			logFile = file
 			logger = log.New(file, "", log.LstdFlags)
 			opts.Scanner.Debug = true
 		}
 	}
 	engine, err := rt.New(opts.DataDir, opts.ConfigManager, opts.Scanner, "standalone", logger)
 	if err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		_ = lock.Release()
 		return nil, err
 	}
@@ -60,8 +65,13 @@ func newInProcess(opts Options, lock *rt.Lock, initialRefresh, autoRefresh bool)
 	engine.WarmCache()
 	engine.Start(rt.StartOptions{InitialRefresh: initialRefresh, AutoRefresh: autoRefresh})
 	client := rt.NewInProcessClient(engine, lock)
-	if sockErr == nil {
-		client.OnClose = stopSocket
+	client.OnClose = func() {
+		if stopSocket != nil {
+			stopSocket()
+		}
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 	}
 	return client, nil
 }

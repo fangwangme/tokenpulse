@@ -91,6 +91,29 @@ func TestAutoRefreshGateUsesFiveMinutes(t *testing.T) {
 	}
 }
 
+func TestAutoRefreshGateUsesRequestStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TOKENPULSE_DATA_DIR", dir)
+	t.Setenv("TOKENPULSE_CONFIG_PATH", filepath.Join(dir, "config.toml"))
+	manager, err := config.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	if err := manager.Save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	rt := &Runtime{
+		Config: manager, lastGoodConfig: cfg,
+		lastUsageRefresh: now.Add(-time.Hour), lastAutoUsageRequest: now,
+	}
+	result := rt.RequestAutoRefresh(true, false)
+	if result.Accepted || !result.Throttled {
+		t.Fatalf("auto gate result = %+v, want throttled from request start", result)
+	}
+}
+
 func TestApplyLocalSettingProviderOrder(t *testing.T) {
 	cfg := config.Default()
 	if err := ApplyLocalSetting(&cfg, "display.quota_provider_order", []any{"opencode", "claude", "opencode"}); err != nil {

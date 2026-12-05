@@ -3,13 +3,13 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -242,8 +242,7 @@ type Manager struct {
 	Path string
 
 	mu       sync.Mutex
-	mtime    time.Time
-	size     int64
+	sum      [sha256.Size]byte
 	cached   Config
 	hasCache bool
 }
@@ -273,26 +272,23 @@ func (m *Manager) Exists() bool {
 // an older version in place. A file that does not parse is an error: no caller
 // may silently replace what the user wrote.
 func (m *Manager) Load() (Config, error) {
-	info, statErr := os.Stat(m.Path)
-	if errors.Is(statErr, os.ErrNotExist) {
+	content, err := os.ReadFile(m.Path)
+	if errors.Is(err, os.ErrNotExist) {
 		cfg := Default()
 		_ = m.Save(&cfg)
 		return cfg, nil
 	}
-	if statErr != nil {
-		return Config{}, statErr
+	if err != nil {
+		return Config{}, err
 	}
+	sum := sha256.Sum256(content)
 	m.mu.Lock()
-	if m.hasCache && m.mtime.Equal(info.ModTime()) && m.size == info.Size() {
+	if m.hasCache && m.sum == sum {
 		cfg := cloneConfig(m.cached)
 		m.mu.Unlock()
 		return cfg, nil
 	}
 	m.mu.Unlock()
-	content, err := os.ReadFile(m.Path)
-	if err != nil {
-		return Config{}, err
-	}
 	cfg, err := Parse(string(content))
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid config file %s: %w", m.Path, err)
@@ -314,17 +310,17 @@ func (m *Manager) Load() (Config, error) {
 	if upgrade {
 		cfg.Version = Version
 		_ = m.Save(&cfg)
+		return cfg, nil
 	}
-	m.remember(&cfg, info)
+	m.remember(&cfg, sum)
 	return cfg, nil
 }
 
-func (m *Manager) remember(cfg *Config, info os.FileInfo) {
+func (m *Manager) remember(cfg *Config, sum [sha256.Size]byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cached = cloneConfig(*cfg)
-	m.mtime = info.ModTime()
-	m.size = info.Size()
+	m.sum = sum
 	m.hasCache = true
 }
 
@@ -444,9 +440,7 @@ func (m *Manager) Save(cfg *Config) error {
 		return err
 	}
 	cleanup = false
-	if info, err := os.Stat(m.Path); err == nil {
-		m.remember(cfg, info)
-	}
+	m.remember(cfg, sha256.Sum256([]byte(b.String())))
 	return nil
 }
 

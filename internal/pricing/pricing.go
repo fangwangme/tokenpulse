@@ -410,10 +410,6 @@ func (s *Service) Available() bool {
 	return len(s.Catalog) > 0
 }
 
-// Load reads the disk cache and refreshes it when stale. A failed fetch keeps
-// the previous catalog. When force is set a fetch is attempted regardless of
-// age, and a failure with no catalog is an error. Concurrent callers share one
-// in-flight fetch and never hold the mutex across the network request.
 func (s *Service) Load(force bool) error {
 	s.mu.Lock()
 	now := s.Now()
@@ -519,10 +515,6 @@ func (s *Service) Sync(db *sql.DB) error {
 	return nil
 }
 
-// migrateCacheSetFlags backfills cache-rate set flags on periods created before
-// the flags existed, then recomputes every affected model. A period is only
-// changed when the catalog confirms the stored rate is explicit; otherwise the
-// historical "rate unset" fallback is preserved.
 func (s *Service) migrateCacheSetFlags(db *sql.DB) error {
 	s.mu.Lock()
 	catalog := make(map[string]Price, len(s.Catalog))
@@ -895,7 +887,15 @@ func (s *Service) SyncPeriods(db *sql.DB) (map[string]bool, error) {
 			continue
 		}
 		if active.Input == price.Input && active.Output == price.Output && active.CacheRead == price.CacheRead &&
-			active.CacheWrite == price.CacheWrite && active.CacheReadSet == price.CacheReadSet && active.CacheWriteSet == price.CacheWriteSet {
+			active.CacheWrite == price.CacheWrite {
+			if active.CacheReadSet != price.CacheReadSet || active.CacheWriteSet != price.CacheWriteSet {
+				if _, err := tx.Exec(`UPDATE model_price_periods SET cache_read_set = ?1, cache_write_set = ?2
+                    WHERE model = ?3 AND effective_from = ?4`,
+					boolInt(price.CacheReadSet), boolInt(price.CacheWriteSet), model, active.From); err != nil {
+					return nil, err
+				}
+				changed[model] = true
+			}
 			if active.Tier != price.Tier || active.Source != price.Source {
 				if _, err := tx.Exec("UPDATE model_price_periods SET tier = ?1, source = ?2 WHERE model = ?3 AND effective_from = ?4",
 					price.Tier, price.Source, model, active.From); err != nil {
