@@ -30,8 +30,11 @@ release. The database schemas in `internal/quota/cache.go` and
 
 ## 1. Phase A — the release PR
 
-Everything in this phase happens on a branch. Per the project convention, work
-in a worktree rather than switching `main` in place:
+User-visible PRs normally bump the version and record their
+`## [X.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md` directly in the feature PR,
+so merging it allows immediate tagging in Phase B without an extra PR. When
+cutting a standalone release from unreleased changes on `main`, work in a
+worktree rather than switching `main` in place:
 
 ```bash
 git switch main && git pull
@@ -57,11 +60,9 @@ git log --oneline "$(git describe --tags --abbrev=0)"..main
 `CHANGELOG.md` **is** the release note: CI publishes that section verbatim as
 the GitHub Release body. Nothing else needs writing.
 
-Ideally each feature PR already added its lines under `## [Unreleased]` as it
-merged — creating that heading if it was not there — and this step is just
-renaming it to `## [X.Y.Z] - YYYY-MM-DD` and tidying it. When entries are
-missing, write them now from the commit log. A release leaves no empty
-`## [Unreleased]` behind.
+Write the section directly under `## [X.Y.Z] - YYYY-MM-DD` (or promote any
+existing `## [Unreleased]` entries into it, leaving no empty `## [Unreleased]`
+heading behind):
 
 ```markdown
 ## [X.Y.Z] - YYYY-MM-DD
@@ -172,7 +173,7 @@ platform stops the release before anything is published.
 ```bash
 gh run watch                                        # follow the release run
 gh release view vX.Y.Z                              # archives + notes present?
-npx @fangwangme/tokenpulse@X.Y.Z --version          # in a clean directory
+bunx @fangwangme/tokenpulse@X.Y.Z --version         # or npx, in a clean directory
 ```
 
 Then clean up the worktree from phase A:
@@ -258,7 +259,7 @@ and cut a new patch version.
 To rehearse the whole thing without touching the registry:
 
 ```bash
-node npm/scripts/build-packages.mjs --version 0.7.0 --artifacts dist --out .local/npm-dist
+node npm/scripts/build-packages.mjs --version X.Y.Z --artifacts dist --out .local/npm-dist
 node npm/scripts/publish-packages.mjs .local/npm-dist --dry-run
 ```
 
@@ -290,5 +291,5 @@ brand-new package name must be done by hand once so the package exists.
 ## 4. After release
 
 Verification is Step 7 above. Nothing else is left — do **not** open a PR just
-to add an empty `## [Unreleased]` heading. The next change to land writes that
-heading itself, in the same PR that adds the entry under it.
+to add an empty `## [Unreleased]` heading. The next user-visible PR bumps the
+version and adds its own dated section directly.

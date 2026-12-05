@@ -268,6 +268,17 @@ func TestAPIAgentNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := usage.RebuildDaily(tx, date, time.Now().UnixMilli()); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	r := request(http.MethodGet, "https://tokenpulse.test/api/usage?preset=today&agents=agy", "")
 	r.Header.Set("Authorization", "Bearer "+token)
 	recorder := perform(server, r)

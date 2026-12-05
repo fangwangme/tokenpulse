@@ -12,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fangwangme/tokenpulse/internal/config"
@@ -62,29 +64,82 @@ const (
 	pingTimeout           = 120 * time.Second
 	pingKillGrace         = 5 * time.Second
 	dailyCatchUpMinutes   = 120
+	dailyRetryMaxAttempts = 3
 	unstartedMargin       = 4 * time.Hour
 	weeklySuccessCooldown = 5 * time.Hour
 	weeklyFailureCooldown = time.Hour
 )
 
-// FormatCommand substitutes {model} and {prompt}, escaping the values.
-func FormatCommand(template, model, prompt string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(template, "{model}", escapeShellValue(model)), "{prompt}", escapeShellValue(prompt))
+func dailyRetryDelay(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 15 * time.Minute
+	case 2:
+		return 30 * time.Minute
+	case 3:
+		return 60 * time.Minute
+	default:
+		return 0
+	}
 }
 
-func escapeShellValue(value string) string {
+func FormatCommand(template, model, prompt string) string {
+	out := replacePlaceholder(template, "{model}", model)
+	return replacePlaceholder(out, "{prompt}", prompt)
+}
+
+func replacePlaceholder(template, placeholder, value string) string {
 	var b strings.Builder
-	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			continue
+	for {
+		index := strings.Index(template, placeholder)
+		if index < 0 {
+			b.WriteString(template)
+			return b.String()
 		}
-		switch r {
-		case '\\', '"', '$', '`':
-			b.WriteByte('\\')
+		b.WriteString(template[:index])
+		switch quoteAt(template, index) {
+		case '\'':
+			b.WriteString(strings.ReplaceAll(value, "'", `'\''`))
+		case '"':
+			b.WriteString(doubleQuoteEscape(value))
+		default:
+			b.WriteString(shellQuote(value))
 		}
-		b.WriteRune(r)
+		template = template[index+len(placeholder):]
 	}
-	return b.String()
+}
+
+func quoteAt(template string, end int) byte {
+	var quote byte
+	for i := 0; i < end; i++ {
+		switch template[i] {
+		case '\\':
+			if quote != '\'' && i+1 < end {
+				i++
+			}
+		case '\'':
+			if quote == 0 {
+				quote = '\''
+			} else if quote == '\'' {
+				quote = 0
+			}
+		case '"':
+			if quote == 0 {
+				quote = '"'
+			} else if quote == '"' {
+				quote = 0
+			}
+		}
+	}
+	return quote
+}
+
+func doubleQuoteEscape(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(value)
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // SanitizeOutputSnippet collapses CLI output into one safe line.
@@ -150,12 +205,15 @@ func parseClock(value string) (hour, minute int, ok bool) {
 	if len(parts) != 2 {
 		return 0, 0, false
 	}
-	if _, err := fmt.Sscanf(parts[0], "%d", &hour); err != nil {
+	parsedHour, err := strconv.Atoi(parts[0])
+	if err != nil {
 		return 0, 0, false
 	}
-	if _, err := fmt.Sscanf(parts[1], "%d", &minute); err != nil {
+	parsedMinute, err := strconv.Atoi(parts[1])
+	if err != nil {
 		return 0, 0, false
 	}
+	hour, minute = parsedHour, parsedMinute
 	if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
 		return 0, 0, false
 	}
@@ -381,13 +439,17 @@ func ExtractWeeklyResetTime(snapshot *provider.QuotaSnapshot, group *string) *ti
 
 type TriggerState struct {
 	DailyTriggered  map[string]string    `json:"daily_triggered"`
+	DailyRetryAfter map[string]time.Time `json:"daily_retry_after"`
+	DailyRetryCount map[string]int       `json:"daily_retry_count"`
 	WeeklyTriggered map[string]time.Time `json:"weekly_triggered"`
 	WeeklyFailed    map[string]bool      `json:"weekly_failed"`
 }
 
 func LoadState(path string) TriggerState {
 	state := TriggerState{
-		DailyTriggered: map[string]string{}, WeeklyTriggered: map[string]time.Time{}, WeeklyFailed: map[string]bool{},
+		DailyTriggered: map[string]string{}, DailyRetryAfter: map[string]time.Time{},
+		DailyRetryCount: map[string]int{}, WeeklyTriggered: map[string]time.Time{},
+		WeeklyFailed: map[string]bool{},
 	}
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -395,6 +457,8 @@ func LoadState(path string) TriggerState {
 	}
 	var raw struct {
 		DailyTriggered  map[string]string    `json:"daily_triggered"`
+		DailyRetryAfter map[string]time.Time `json:"daily_retry_after"`
+		DailyRetryCount map[string]int       `json:"daily_retry_count"`
 		WeeklyTriggered map[string]time.Time `json:"weekly_triggered"`
 		WeeklyFailed    []string             `json:"weekly_failed"`
 	}
@@ -403,6 +467,12 @@ func LoadState(path string) TriggerState {
 	}
 	if raw.DailyTriggered != nil {
 		state.DailyTriggered = raw.DailyTriggered
+	}
+	if raw.DailyRetryAfter != nil {
+		state.DailyRetryAfter = raw.DailyRetryAfter
+	}
+	if raw.DailyRetryCount != nil {
+		state.DailyRetryCount = raw.DailyRetryCount
 	}
 	if raw.WeeklyTriggered != nil {
 		state.WeeklyTriggered = raw.WeeklyTriggered
@@ -416,19 +486,45 @@ func LoadState(path string) TriggerState {
 func (s TriggerState) Save(path string) {
 	payload := struct {
 		DailyTriggered  map[string]string    `json:"daily_triggered"`
+		DailyRetryAfter map[string]time.Time `json:"daily_retry_after"`
+		DailyRetryCount map[string]int       `json:"daily_retry_count"`
 		WeeklyTriggered map[string]time.Time `json:"weekly_triggered"`
 		WeeklyFailed    []string             `json:"weekly_failed"`
-	}{s.DailyTriggered, s.WeeklyTriggered, nil}
-	for key := range s.WeeklyFailed {
-		payload.WeeklyFailed = append(payload.WeeklyFailed, key)
+	}{
+		DailyTriggered: s.DailyTriggered, DailyRetryAfter: s.DailyRetryAfter,
+		DailyRetryCount: s.DailyRetryCount, WeeklyTriggered: s.WeeklyTriggered,
+	}
+	for key, failed := range s.WeeklyFailed {
+		if failed {
+			payload.WeeklyFailed = append(payload.WeeklyFailed, key)
+		}
 	}
 	sort.Strings(payload.WeeklyFailed)
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	_ = os.WriteFile(path, data, 0o644)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".keeper-state-*.json.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(tmpPath, path)
 }
 
 func (s TriggerState) DailyDate(agent string, location *time.Location) *time.Time {
@@ -474,11 +570,16 @@ func (e *Engine) Execute(request Request) ExecutionRecord {
 		}
 		if err != nil {
 			command := FormatCommand(request.Config.Command, "unresolved", request.Config.Prompt)
-			return ExecutionRecord{
+			record := ExecutionRecord{
 				Agent: request.Agent, Trigger: request.Trigger, Model: "unresolved",
 				Prompt: request.Config.Prompt, CommandExecuted: command, Timestamp: start,
-				Success: false, OutputSnippet: SanitizeOutputSnippet("Model resolution failed: " + err.Error()),
+				DurationMs: time.Since(start).Milliseconds(), Success: false,
+				OutputSnippet: SanitizeOutputSnippet("Model resolution failed: " + err.Error()),
 			}
+			if e.History != nil {
+				_ = e.History.Record(record)
+			}
+			return record
 		}
 	}
 	command := FormatCommand(request.Config.Command, model, request.Config.Prompt)
@@ -498,6 +599,8 @@ func (e *Engine) Execute(request Request) ExecutionRecord {
 func runCommand(command string, timeout time.Duration) (bool, *int, string) {
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Stdin = nil
+	cmd.WaitDelay = pingKillGrace
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -519,11 +622,15 @@ func runCommand(command string, timeout time.Duration) (bool, *int, string) {
 		}
 		return err == nil, &code, snippet
 	case <-time.After(timeout):
-		_ = cmd.Process.Signal(os.Interrupt)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
 		select {
 		case <-done:
 		case <-time.After(pingKillGrace):
-			_ = cmd.Process.Kill()
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			select {
+			case <-done:
+			case <-time.After(pingKillGrace):
+			}
 		}
 		return false, nil, fmt.Sprintf("Execution timed out after %ds", int(timeout.Seconds()))
 	}
@@ -552,6 +659,8 @@ func NewEngine(cfg config.KeeperConfig, statePath string) *Engine {
 func (e *Engine) snapshotLocked() TriggerState {
 	return TriggerState{
 		DailyTriggered:  cloneStringMap(e.State.DailyTriggered),
+		DailyRetryAfter: cloneTimeMap(e.State.DailyRetryAfter),
+		DailyRetryCount: cloneIntMap(e.State.DailyRetryCount),
 		WeeklyTriggered: cloneTimeMap(e.State.WeeklyTriggered),
 		WeeklyFailed:    cloneBoolMap(e.State.WeeklyFailed),
 	}
@@ -573,6 +682,17 @@ func cloneTimeMap(source map[string]time.Time) map[string]time.Time {
 		return map[string]time.Time{}
 	}
 	out := make(map[string]time.Time, len(source))
+	for key, value := range source {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneIntMap(source map[string]int) map[string]int {
+	if source == nil {
+		return map[string]int{}
+	}
+	out := make(map[string]int, len(source))
 	for key, value := range source {
 		out[key] = value
 	}
@@ -622,10 +742,19 @@ func (e *Engine) UpdateConfig(cfg config.KeeperConfig) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) InFlight(key string) bool {
+func (e *Engine) InFlightAgent(agent string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.pings[key]
+	if e.pings[agent] {
+		return true
+	}
+	prefix := agent + ":"
+	for key := range e.pings {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) inFlightLocked(key string) bool { return e.pings[key] }
@@ -653,9 +782,20 @@ func (e *Engine) CheckScheduled(snapshots []provider.QuotaSnapshot, now time.Tim
 		}
 		if cfg.SessionKeeperEnabled && !e.inFlightLocked(agent) {
 			last := e.State.DailyDate(agent, now.Location())
-			if ShouldTriggerDaily(cfg.DailyWakeupTime, last, now) {
-				k := now.Format("2006-01-02")
-				e.State.DailyTriggered[agent] = k
+			retryAt, retrying := e.State.DailyRetryAfter[agent]
+			today := now.Format("2006-01-02")
+			attempt := e.State.DailyRetryCount[agent]
+			if attempt == 0 && retrying {
+				attempt = 1
+			}
+			retrying = retrying && e.State.DailyTriggered[agent] == today &&
+				attempt > 0 && attempt <= dailyRetryMaxAttempts && !now.Before(retryAt)
+			if retrying || ShouldTriggerDaily(cfg.DailyWakeupTime, last, now) {
+				if !retrying {
+					delete(e.State.DailyRetryAfter, agent)
+					delete(e.State.DailyRetryCount, agent)
+				}
+				e.State.DailyTriggered[agent] = today
 				e.markLocked(agent, true)
 				e.persistLocked()
 				requests = append(requests, Request{Agent: agent, Key: agent, Trigger: TriggerDaily, Config: cfg})
@@ -724,7 +864,7 @@ func (e *Engine) CheckQuota(snapshots []provider.QuotaSnapshot, now time.Time) [
 				continue
 			}
 			e.State.WeeklyTriggered[target.Key] = now
-			e.State.WeeklyFailed[target.Key] = false
+			delete(e.State.WeeklyFailed, target.Key)
 			e.markLocked(target.Key, true)
 			e.persistLocked()
 			requests = append(requests, Request{
@@ -741,13 +881,30 @@ func (e *Engine) Finish(request Request, record ExecutionRecord) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.markLocked(request.Key, false)
-	if request.Trigger == TriggerWeekly {
-		e.State.WeeklyFailed[request.Key] = !record.Success
-		if !record.Success {
-			// A failed ping retries after the shorter cooldown.
-			if last, ok := e.State.WeeklyTriggered[request.Key]; ok {
-				e.State.WeeklyTriggered[request.Key] = last
+	switch request.Trigger {
+	case TriggerDaily:
+		if record.Success {
+			delete(e.State.DailyRetryAfter, request.Key)
+			delete(e.State.DailyRetryCount, request.Key)
+		} else {
+			at := record.Timestamp
+			if at.IsZero() {
+				at = time.Now()
 			}
+			attempt := e.State.DailyRetryCount[request.Key] + 1
+			e.State.DailyRetryCount[request.Key] = attempt
+			if delay := dailyRetryDelay(attempt); delay > 0 {
+				e.State.DailyRetryAfter[request.Key] = at.Add(delay)
+			} else {
+				delete(e.State.DailyRetryAfter, request.Key)
+			}
+		}
+		e.persistLocked()
+	case TriggerWeekly:
+		if record.Success {
+			delete(e.State.WeeklyFailed, request.Key)
+		} else {
+			e.State.WeeklyFailed[request.Key] = true
 		}
 		e.persistLocked()
 	}
@@ -828,9 +985,6 @@ func (h *History) Recent(limit int) []ExecutionRecord {
 			record.ExitCode = &code
 		}
 		records = append(records, record)
-	}
-	for i, j := 0, len(records)-1; i < j; i, j = i+1, j-1 {
-		records[i], records[j] = records[j], records[i]
 	}
 	return records
 }

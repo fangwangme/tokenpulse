@@ -3,11 +3,13 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 
@@ -28,8 +30,7 @@ type Config struct {
 }
 
 type ProviderConfig struct {
-	Enabled bool    `toml:"enabled"`
-	Path    *string `toml:"path,omitempty"`
+	Enabled bool `toml:"enabled"`
 }
 
 type DisplayConfig struct {
@@ -239,6 +240,11 @@ func DefaultKeeperAgents() map[string]AgentKeeperConfig {
 // Manager is bound to one config file.
 type Manager struct {
 	Path string
+
+	mu       sync.Mutex
+	sum      [sha256.Size]byte
+	cached   Config
+	hasCache bool
 }
 
 // New returns a manager for TOKENPULSE_CONFIG_PATH or the data directory.
@@ -266,39 +272,70 @@ func (m *Manager) Exists() bool {
 // an older version in place. A file that does not parse is an error: no caller
 // may silently replace what the user wrote.
 func (m *Manager) Load() (Config, error) {
-	if !m.Exists() {
+	content, err := os.ReadFile(m.Path)
+	if errors.Is(err, os.ErrNotExist) {
 		cfg := Default()
 		_ = m.Save(&cfg)
 		return cfg, nil
 	}
-	content, err := os.ReadFile(m.Path)
 	if err != nil {
 		return Config{}, err
 	}
+	sum := sha256.Sum256(content)
+	m.mu.Lock()
+	if m.hasCache && m.sum == sum {
+		cfg := cloneConfig(m.cached)
+		m.mu.Unlock()
+		return cfg, nil
+	}
+	m.mu.Unlock()
 	cfg, err := Parse(string(content))
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid config file %s: %w", m.Path, err)
 	}
 
-	modified := false
+	upgrade := cfg.Version < Version
 	defaults := DefaultKeeperAgents()
 	for name, def := range defaults {
-		if existing, ok := cfg.Keeper.Agents[name]; ok {
-			if existing.Command == "" {
-				existing.Command = def.Command
-				cfg.Keeper.Agents[name] = existing
-				modified = true
-			}
-		} else {
+		existing, ok := cfg.Keeper.Agents[name]
+		if !ok {
 			cfg.Keeper.Agents[name] = def
-			modified = true
+			continue
+		}
+		if existing.Command == "" {
+			existing.Command = def.Command
+			cfg.Keeper.Agents[name] = existing
 		}
 	}
-	if cfg.Version < Version || modified {
+	if upgrade {
 		cfg.Version = Version
 		_ = m.Save(&cfg)
+		return cfg, nil
 	}
+	m.remember(&cfg, sum)
 	return cfg, nil
+}
+
+func (m *Manager) remember(cfg *Config, sum [sha256.Size]byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cached = cloneConfig(*cfg)
+	m.sum = sum
+	m.hasCache = true
+}
+
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	out.Providers = make(map[string]ProviderConfig, len(cfg.Providers))
+	for key, value := range cfg.Providers {
+		out.Providers[key] = value
+	}
+	out.Display.QuotaProviderOrder = append([]string(nil), cfg.Display.QuotaProviderOrder...)
+	out.Keeper.Agents = make(map[string]AgentKeeperConfig, len(cfg.Keeper.Agents))
+	for key, value := range cfg.Keeper.Agents {
+		out.Keeper.Agents[key] = value
+	}
+	return out
 }
 
 // Parse decodes TOML over the defaults, so an absent key keeps its default.
@@ -403,6 +440,7 @@ func (m *Manager) Save(cfg *Config) error {
 		return err
 	}
 	cleanup = false
+	m.remember(cfg, sha256.Sum256([]byte(b.String())))
 	return nil
 }
 
@@ -427,29 +465,6 @@ func (m *Manager) DisableProvider(provider string) error {
 		cfg.Providers[provider] = p
 	}
 	return m.Save(&cfg)
-}
-
-func (m *Manager) ToggleAgentSessionKeeper(agent string) (bool, error) {
-	return m.toggleAgentKeeper(agent, func(c *AgentKeeperConfig) *bool { return &c.SessionKeeperEnabled })
-}
-
-func (m *Manager) ToggleAgentWeeklyKeeper(agent string) (bool, error) {
-	return m.toggleAgentKeeper(agent, func(c *AgentKeeperConfig) *bool { return &c.WeeklyKeeperEnabled })
-}
-
-func (m *Manager) toggleAgentKeeper(agent string, field func(*AgentKeeperConfig) *bool) (bool, error) {
-	cfg, err := m.Load()
-	if err != nil {
-		return false, err
-	}
-	entry, ok := cfg.Keeper.Agents[agent]
-	if !ok {
-		entry = DefaultKeeperAgents()[agent]
-	}
-	flag := field(&entry)
-	*flag = !*flag
-	cfg.Keeper.Agents[agent] = entry
-	return *flag, m.Save(&cfg)
 }
 
 // EnabledQuotaProviders lists enabled config entries that are quota providers,

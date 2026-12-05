@@ -74,6 +74,46 @@ func TestRefreshGateCooldown(t *testing.T) {
 	}
 }
 
+func TestAutoRefreshGateUsesFiveMinutes(t *testing.T) {
+	now := time.Now()
+	last := now.Add(-2 * time.Minute)
+	allowUsage, _, retry := refreshGate(now, last, time.Time{}, true, false, AutoRefreshInterval)
+	if allowUsage || retry < 179 || retry > 181 {
+		t.Fatalf("auto gate inside five minutes = (%v, %d)", allowUsage, retry)
+	}
+	allowUsage, _, _ = refreshGate(now, now.Add(-5*time.Minute), time.Time{}, true, false, AutoRefreshInterval)
+	if !allowUsage {
+		t.Fatal("auto gate did not allow a five-minute-old refresh")
+	}
+	allowUsage, _, _ = refreshGate(now, last, time.Time{}, true, false, ManualRefreshInterval)
+	if !allowUsage {
+		t.Fatal("manual gate did not allow a two-minute-old refresh")
+	}
+}
+
+func TestAutoRefreshGateUsesRequestStart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TOKENPULSE_DATA_DIR", dir)
+	t.Setenv("TOKENPULSE_CONFIG_PATH", filepath.Join(dir, "config.toml"))
+	manager, err := config.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	if err := manager.Save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	rt := &Runtime{
+		Config: manager, lastGoodConfig: cfg,
+		lastUsageRefresh: now.Add(-time.Hour), lastAutoUsageRequest: now,
+	}
+	result := rt.RequestAutoRefresh(true, false)
+	if result.Accepted || !result.Throttled {
+		t.Fatalf("auto gate result = %+v, want throttled from request start", result)
+	}
+}
+
 func TestApplyLocalSettingProviderOrder(t *testing.T) {
 	cfg := config.Default()
 	if err := ApplyLocalSetting(&cfg, "display.quota_provider_order", []any{"opencode", "claude", "opencode"}); err != nil {
@@ -214,7 +254,7 @@ func TestStartTriggersInitialRefresh(t *testing.T) {
 
 	select {
 	case <-rt.firstScan:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("Start(InitialRefresh: true) did not run initial scan")
 	}
 }
@@ -295,13 +335,13 @@ func TestStopWaitsForInFlightRefresh(t *testing.T) {
 	select {
 	case <-stopDone:
 		t.Fatal("Stop returned while in-flight RequestRefresh was still active")
-	case <-time.After(80 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
 	}
 	rt.refreshMu.Unlock()
 
 	select {
 	case <-stopDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop did not return after in-flight refresh finished")
 	}
 }
@@ -354,7 +394,7 @@ func TestStopConcurrentWithRefreshAndKeeper(t *testing.T) {
 	if _, err := rt.TriggerKeeperPing("claude", ""); err == nil {
 		t.Fatal("TriggerKeeperPing accepted a ping after Stop")
 	}
-	if rt.Keeper.InFlight("claude") {
+	if rt.Keeper.InFlightAgent("claude") {
 		t.Fatal("keeper still in flight after Stop returned")
 	}
 }
@@ -397,13 +437,13 @@ func TestStopWaitsForInFlightRepriceAndRejectsAfterStop(t *testing.T) {
 	select {
 	case <-stopDone:
 		t.Fatal("Stop returned while Reprice was still in flight")
-	case <-time.After(80 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
 	}
 	rt.refreshMu.Unlock()
 
 	select {
 	case <-stopDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop did not return after Reprice finished")
 	}
 

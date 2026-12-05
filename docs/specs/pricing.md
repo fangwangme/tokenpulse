@@ -5,11 +5,6 @@ way, and every surface that shows cost says so. Token counts are facts read
 from agent files, some of which no longer exist on disk; prices and costs are
 derived from them and can always be recomputed.
 
-This replaces the earlier LiteLLM-first selection with fuzzy, alias, family and
-nearest-version matching, and the per-day pricing snapshots. Those picked
-reseller or neighbouring-model prices for models whose owner publishes its own
-price.
-
 ## Catalog sources
 
 - `models.dev` (`https://models.dev/api.json`) is the primary catalog. LiteLLM's
@@ -17,18 +12,19 @@ price.
   OpenRouter, Vercel and Cloudflare prices are read from their `models.dev`
   provider entries; there is no separate OpenRouter fetch.
 - Both are fetched in parallel with a 30-second timeout each and cached on disk
-  as `pricing-cache.json` in the data directory, carrying a `schemaVersion`,
-  for 24 hours. A long-running process re-checks the age
-  before each scan and re-fetches once stale. `--refresh-pricing` forces a
-  fetch.
+  as `pricing-cache.json` (written atomically via temp file and rename) in the
+  data directory, carrying a `schemaVersion`, for 24 hours. A long-running
+  process re-checks the age before each scan and re-fetches once stale without
+  holding the catalog mutex across the network request, so concurrent API
+  reads (`Available()`) are never blocked by a refresh. `--refresh-pricing`
+  forces a fetch.
 - A failed `models.dev` fetch changes nothing: the previously loaded catalog
   stays selected, no price period is synced, and the disk cache is not
   overwritten. A LiteLLM failure alone keeps the `models.dev` result, and the
   cache is written.
-- A cache with another `schemaVersion` is ignored, and the Rust releases'
-  `pricing.json` is never read, so an upgrade never prices from the retired
-  selection.
-  Prices stay unavailable until the first successful `models.dev` fetch.
+- A cache with another `schemaVersion` is ignored, and legacy `pricing.json`
+  files are never read. Prices stay unavailable until the first successful
+  `models.dev` fetch.
 - Official `release_date` metadata is kept in the cache and synced into
   `model_releases` for Antigravity's unversioned-family resolution
   (`antigravity-model-aliases.md`).
@@ -57,7 +53,7 @@ price.
 Each model is priced from the first stage that has an exact entry:
 
 1. **Official, global** — the owner's own provider: Claude → `anthropic`;
-   GPT/Codex → `openai`; Gemini → `google`, then `google-vertex`; DeepSeek →
+   GPT/Codex/ChatGPT/o1/o3/o4 → `openai`; Gemini → `google`, then `google-vertex`; DeepSeek →
    `deepseek`; GLM → `zai`; MiniMax → `minimax`; Kimi → `moonshotai`; Muse →
    `meta`; Nemotron → `nvidia`; Inkling → `thinkingmachines`. The owner comes
    from the model id; a provider hosting another company's model (NVIDIA
@@ -81,18 +77,20 @@ Each model is priced from the first stage that has an exact entry:
   `fallback-openrouter`, `fallback-vercel`, `fallback-cloudflare`) and a
   `source` (the provider key, or a LiteLLM entry's `litellm_provider`). Both are
   metadata and never affect selection.
-- Cache reads use the cache-read price, else 0.1 × the input price; cache
-  writes use the cache-write price, else the input price. A published `0` is a
-  real price. Only the base context tier is priced. Reasoning tokens are priced
+- Cache reads use the published cache-read price when present (including an
+  explicit `0`), else 0.1 × the input price; cache writes use the published
+  cache-write price when present (including an explicit `0`), else the input
+  price. Only the base context tier is priced. Reasoning tokens are priced
   at the output price.
 
 ## Price periods
 
 Prices are stored as periods: `model_price_periods (model, effective_from,
-effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate, tier,
-source)`, rates in USD per million tokens, `tier` and `source` nullable, next to
-`model_releases (model, release_date)`. Only the catalog sync and `reprice`
-write periods; looking up a price never writes one.
+effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate,
+cache_read_set, cache_write_set, tier, source)`, rates in USD per million
+tokens, `tier` and `source` nullable, next to `model_releases (model,
+release_date)`. Only the catalog sync and `reprice` write periods; looking up a
+price never writes one.
 
 - A model without a period gets its selected price from `0000-01-01`, open
   ended, so it also covers earlier unpriced messages.
@@ -104,23 +102,33 @@ write periods; looking up a price never writes one.
 - Every period change recomputes `cost_usd` and `unpriced` of the messages it
   covers from the period's start, including messages ingested today. Earlier
   days keep their historical period.
-- After each catalog load that changes entries, periods and releases are synced
-  before the scan prices new messages; then every `unpriced = 1` message of
-  every source is looked up by `(canonical model, date)` and, when a period
-  covers it, backfilled with that cost and `unpriced = 0`.
+- A one-time upgrade backfills `cache_read_set` / `cache_write_set` on periods
+  created before those columns existed, using the cached catalog. A flag is set
+  only when the stored rate equals the catalog rate, so an unset rate keeps the
+  fallback; the affected models' full history is recomputed before the pending
+  marker clears.
+- After each catalog load that changes entries (or when `model_price_periods`
+  is empty), periods and releases are synced before the scan prices new
+  messages; the dirty flag is cleared only after `SyncPeriods` commits. Only
+  when that sync runs (initial sync or catalog change) is every `unpriced = 1`
+  message of every source looked up by `(canonical model, date)` and, when a
+  period covers it, backfilled with that cost and `unpriced = 0`.
+- When an existing message is re-ingested with unchanged token counts, a stored
+  cost above `0` stays byte for byte until `reprice --apply`. When its token
+  counts change (e.g. a streaming transcript gains output tokens), its cost is
+  recomputed from the period covering its date.
 - A model priced again after a closed gap opens a new period from today;
   messages dated inside the gap stay unpriced until `reprice --apply`.
 - No sync runs from an unavailable or empty catalog, so an offline start can
   never close every period.
 
-### Migration from the Rust releases
+### Upgrading older ledgers
 
-The ledger gains `unpriced` on each message, set to 1 where the stored cost is
-0 and the tokens are not, else 0. A message with a stored cost above 0 keeps
-that cost, byte for byte, until the user runs `reprice --apply`. Unpriced
-messages of every date are backfilled by the first sync as any unpriced
-message is: they had no cost, and gain the period price that covers them. The
-per-day pricing snapshots are no longer read.
+When migrating a ledger without the `unpriced` column, `unpriced` is set to 1
+where stored cost is 0 and tokens are non-zero (else 0). Messages with a stored
+cost above 0 keep that cost byte for byte until `reprice --apply`; unpriced
+messages are backfilled on the first catalog sync. Legacy per-day pricing
+snapshots are ignored.
 
 ## Reprice
 

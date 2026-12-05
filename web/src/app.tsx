@@ -103,6 +103,7 @@ export function App() {
         const token = decodeURIComponent(hash.slice("#token=".length));
         history.replaceState(null, "", window.location.pathname + window.location.search);
         await pair(token);
+        await loadState();
       } else {
         await loadState();
       }

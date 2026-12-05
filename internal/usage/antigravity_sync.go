@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -334,6 +335,11 @@ func inferRuntimeKind(command, exePath string) antigravityRuntime {
 }
 
 func processExecutablePath(pid int) string {
+	if runtime.GOOS == "linux" {
+		if path, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil {
+			return path
+		}
+	}
 	out, err := runCommand("lsof", "-p", strconv.Itoa(pid), "-Fn")
 	if err != nil {
 		return ""
@@ -389,11 +395,54 @@ func unquoteFlag(value string) string {
 }
 
 func findListeningPorts(pid int) []int {
+	if runtime.GOOS == "linux" {
+		if ports := linuxListeningPorts(pid); len(ports) > 0 {
+			sort.Ints(ports)
+			return ports
+		}
+	}
 	ports := runPortQuery("lsof", "-Pan", "-p", strconv.Itoa(pid), "-iTCP", "-sTCP:LISTEN")
 	if len(ports) == 0 {
 		ports = runPortQuery("lsof", "-Pan", "-p", strconv.Itoa(pid), "-i")
 	}
 	sort.Ints(ports)
+	return ports
+}
+
+func linuxListeningPorts(pid int) []int {
+	inodes := map[string]bool{}
+	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	if err != nil {
+		return nil
+	}
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join(fmt.Sprintf("/proc/%d/fd", pid), entry.Name()))
+		if err != nil || !strings.HasPrefix(target, "socket:[") {
+			continue
+		}
+		inodes[strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")] = true
+	}
+	var ports []int
+	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		content, err := os.ReadFile(table)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(content), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 10 || fields[3] != "0A" || !inodes[fields[9]] {
+				continue
+			}
+			_, portHex, ok := strings.Cut(fields[1], ":")
+			if !ok {
+				continue
+			}
+			port, err := strconv.ParseInt(portHex, 16, 32)
+			if err == nil && port > 0 {
+				ports = append(ports, int(port))
+			}
+		}
+	}
 	return ports
 }
 

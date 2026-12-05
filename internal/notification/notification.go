@@ -5,6 +5,7 @@ package notification
 import (
 	_ "embed"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -31,13 +32,21 @@ type Recovery struct {
 
 // NotifyQuotaRestored announces a batch at the configured level.
 func NotifyQuotaRestored(level config.NotificationLevel, sound string, events []Recovery) {
+	notifyQuotaRestored(level, sound, events, os.Stdout, true)
+}
+
+func NotifyQuotaRestoredQuiet(level config.NotificationLevel, sound string, events []Recovery) {
+	notifyQuotaRestored(level, sound, events, io.Discard, false)
+}
+
+func notifyQuotaRestored(level config.NotificationLevel, sound string, events []Recovery, out io.Writer, terminal bool) {
 	if level == config.NotificationOff || len(events) == 0 {
 		return
 	}
 	message := Summarize(events)
-	PlayAlertSound(sound)
-	if level == config.NotificationTerminal || level == config.NotificationSystem {
-		SendTerminalNotification(message)
+	bell := playAlertSound(sound, out, terminal)
+	if terminal && (level == config.NotificationTerminal || level == config.NotificationSystem) {
+		sendTerminalNotification(out, message, !bell)
 	}
 	if level == config.NotificationSystem {
 		SendSystemNotification(message)
@@ -57,23 +66,27 @@ func Summarize(events []Recovery) string {
 	}
 }
 
-// PlayAlertSound plays a sound on a background goroutine.
-func PlayAlertSound(sound string) {
+func PlayAlertSoundQuiet(sound string) {
+	playAlertSound(sound, io.Discard, false)
+}
+
+func playAlertSound(sound string, out io.Writer, terminal bool) bool {
 	sound = strings.TrimSpace(sound)
 	if sound == "" || strings.EqualFold(sound, SOUNDNone) {
-		return
+		return false
 	}
-	go func() {
-		if runtime.GOOS == "darwin" {
-			path := resolveSoundPath(sound)
-			if path == "" {
-				return
-			}
-			_ = exec.Command("afplay", path).Run()
-			return
+	if runtime.GOOS == "darwin" {
+		path := resolveSoundPath(sound)
+		if path != "" {
+			go func() { _ = exec.Command("afplay", path).Run() }()
 		}
-		_, _ = os.Stdout.WriteString("\x07")
-	}()
+		return false
+	}
+	if !terminal || out == nil {
+		return false
+	}
+	_, _ = io.WriteString(out, "\x07")
+	return true
 }
 
 func resolveSoundPath(sound string) string {
@@ -97,10 +110,14 @@ func resolveSoundPath(sound string) string {
 	return path
 }
 
-// SendTerminalNotification rings the terminal bell and emits OSC 9.
-func SendTerminalNotification(message string) {
-	_, _ = os.Stdout.WriteString("\x07")
-	_, _ = os.Stdout.WriteString("\x1b]9;TokenPulse: " + message + "\x1b\\")
+func sendTerminalNotification(out io.Writer, message string, bell bool) {
+	if out == nil {
+		return
+	}
+	if bell {
+		_, _ = io.WriteString(out, "\x07")
+	}
+	_, _ = io.WriteString(out, "\x1b]9;TokenPulse: "+message+"\x1b\\")
 }
 
 // SendSystemNotification shows a macOS Notification Center banner.

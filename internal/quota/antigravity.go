@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fangwangme/tokenpulse/internal/provider"
@@ -23,6 +26,7 @@ import (
 const (
 	antigravityExpiry = "Antigravity: login expired — open Antigravity to refresh it"
 	agyTimeout        = 15 * time.Second
+	agyKillGrace      = 2 * time.Second
 )
 
 // AntigravityFetcher reads quota from a running language server, the agy CLI,
@@ -210,23 +214,19 @@ func extractQuotaGroups(response map[string]any) (quotaGroups, bool) {
 				continue
 			}
 			bucketID, _ := bucketMap["bucketId"].(string)
+			if bucketID == "" {
+				bucketID, _ = bucketMap["bucket_id"].(string)
+			}
 			window, _ := bucketMap["window"].(string)
-			remaining, _ := bucketMap["remainingFraction"].(float64)
+			var remaining float64
+			if value, ok := bucketMap["remainingFraction"].(float64); ok {
+				remaining = value
+			} else if value, ok := bucketMap["remaining_fraction"].(float64); ok {
+				remaining = value
+			}
 			reset, _ := bucketMap["resetTime"].(string)
 			if reset == "" {
-				if r, ok := bucketMap["reset_time"].(string); ok {
-					reset = r
-				}
-			}
-			if window == "" {
-				if w, ok := bucketMap["window"].(string); ok {
-					window = w
-				}
-			}
-			if remaining == 0 {
-				if r, ok := bucketMap["remaining_fraction"].(float64); ok {
-					remaining = r
-				}
+				reset, _ = bucketMap["reset_time"].(string)
 			}
 			group.buckets = append(group.buckets, struct {
 				id                string
@@ -301,7 +301,8 @@ func antigravityWindows(groups []quotaGroup) []provider.RateWindow {
 			windows = append(windows, built{rank, groupIdx, windowRank, window})
 		}
 	}
-	stableSort(windows, func(a, b built) bool {
+	sort.SliceStable(windows, func(i, j int) bool {
+		a, b := windows[i], windows[j]
 		if a.groupRank != b.groupRank {
 			return a.groupRank < b.groupRank
 		}
@@ -315,14 +316,6 @@ func antigravityWindows(groups []quotaGroup) []provider.RateWindow {
 		out = append(out, item.window)
 	}
 	return out
-}
-
-func stableSort[T any](values []T, less func(a, b T) bool) {
-	for i := 1; i < len(values); i++ {
-		for j := i; j > 0 && less(values[j], values[j-1]); j-- {
-			values[j], values[j-1] = values[j-1], values[j]
-		}
-	}
 }
 
 func windowDescriptor(window string) (string, int, *int64) {
@@ -366,6 +359,8 @@ func (f *AntigravityFetcher) fetchAgyCLI() *provider.QuotaSnapshot {
 	}
 	cmd := exec.Command("agy", "-p", "/usage", "--output-format", "json")
 	cmd.Stdin = nil
+	cmd.WaitDelay = agyKillGrace
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -380,7 +375,16 @@ func (f *AntigravityFetcher) fetchAgyCLI() *provider.QuotaSnapshot {
 			return nil
 		}
 	case <-time.After(agyTimeout):
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+		select {
+		case <-done:
+		case <-time.After(agyKillGrace):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			select {
+			case <-done:
+			case <-time.After(agyKillGrace):
+			}
+		}
 		return nil
 	}
 	var wrapper struct {
@@ -419,7 +423,17 @@ func (f *AntigravityFetcher) fetchAgyCLI() *provider.QuotaSnapshot {
 	return snapshot
 }
 
+var (
+	agyOnce      sync.Once
+	agyAvailable bool
+)
+
 func agySupported() bool {
+	agyOnce.Do(func() { agyAvailable = detectAgySupport() })
+	return agyAvailable
+}
+
+func detectAgySupport() bool {
 	cmd := exec.Command("agy", "--version")
 	cmd.Stdin = nil
 	out, err := cmd.Output()

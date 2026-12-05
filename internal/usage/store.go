@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,10 +18,25 @@ import (
 	"github.com/fangwangme/tokenpulse/internal/provider"
 )
 
-const canonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
+const CanonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
+
+const CanonicalSourceRankSQL = "CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END"
+
+func canonicalSourceName(source string) string {
+	switch source {
+	case "antigravity-cli", "antigravity-desktop", "antigravity-ide":
+		return "antigravity"
+	default:
+		return source
+	}
+}
 
 const refreshSlackDays = 1
 const fallbackLookbackDays = 2
+
+const PriceCacheSetMigrationKey = "price_cache_set_migration"
+
+var ErrSchemaOutdated = errors.New("usage database schema is outdated; run `tokenpulse` once without --no-scan or restart serve to finish the migration")
 
 // CostFunc returns a message's price under the current catalog. priced=false
 // means no period covers the model and date, so the message is unpriced.
@@ -38,6 +54,26 @@ func NewStore(path string) *Store { return &Store{Path: path} }
 // changes, so a report never waits behind a running scan.
 func NewReadOnlyStore(path string) *Store { return &Store{Path: path, readOnly: true} }
 
+func EnsureSchema(path string) error {
+	db, err := NewStore(path).Open()
+	if err != nil {
+		return err
+	}
+	return db.Close()
+}
+
+func CheckReportSchema(db *sql.DB) error {
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
+        ('usage_messages', 'daily_model_usage', 'daily_session_usage', 'app_state')`).Scan(&count); err != nil {
+		return err
+	}
+	if count != 4 {
+		return ErrSchemaOutdated
+	}
+	return nil
+}
+
 var schemaMu sync.Mutex
 var schemaDone = map[string]bool{}
 
@@ -48,6 +84,10 @@ func (s *Store) Open() (*sql.DB, error) {
 			return nil, err
 		}
 		db.SetMaxOpenConns(1)
+		if err := CheckReportSchema(db); err != nil {
+			db.Close()
+			return nil, err
+		}
 		return db, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o755); err != nil {
@@ -118,10 +158,7 @@ func (s *Store) CheckStaleParserVersions(versions map[string]string) (map[string
 		if err := rows.Scan(&source, &version); err != nil {
 			return nil, err
 		}
-		canonical := source
-		if source == "antigravity" || source == "antigravity-cli" || source == "antigravity-desktop" || source == "antigravity-ide" {
-			canonical = "antigravity"
-		}
+		canonical := canonicalSourceName(source)
 		if expected, ok := versions[canonical]; ok && version != expected {
 			stale[canonical] = true
 		}
@@ -140,6 +177,79 @@ ON CONFLICT(source) DO UPDATE SET last_refresh_started_ms = MAX(last_refresh_sta
 	return err
 }
 
+type SourceHealth struct {
+	LastAttemptAt int64  `json:"lastAttemptAt"`
+	LastSuccessAt int64  `json:"lastSuccessAt"`
+	Error         string `json:"error,omitempty"`
+}
+
+func (s *Store) RecordSourceAttempt(source string, at int64) error {
+	db, err := s.Open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO source_refresh_state (source, last_refresh_started_ms, last_attempt_at)
+VALUES (?1, 0, ?2)
+ON CONFLICT(source) DO UPDATE SET last_attempt_at = excluded.last_attempt_at`, source, at)
+	return err
+}
+
+func (s *Store) RecordSourceSuccess(source string, at int64) error {
+	db, err := s.Open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO source_refresh_state (source, last_refresh_started_ms, last_success_at, error)
+VALUES (?1, 0, ?2, '')
+ON CONFLICT(source) DO UPDATE SET last_success_at = excluded.last_success_at, error = ''`, source, at)
+	return err
+}
+
+func (s *Store) RecordSourceError(source string, at int64, message string) error {
+	db, err := s.Open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec(`INSERT INTO source_refresh_state (source, last_refresh_started_ms, last_attempt_at, error)
+VALUES (?1, 0, ?2, ?3)
+ON CONFLICT(source) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, error = excluded.error`,
+		source, at, message)
+	return err
+}
+
+func (s *Store) SourceHealth() (map[string]SourceHealth, error) {
+	db, err := s.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query("SELECT source, last_attempt_at, last_success_at, error FROM source_refresh_state")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]SourceHealth{}
+	for rows.Next() {
+		var source string
+		var health SourceHealth
+		if err := rows.Scan(&source, &health.LastAttemptAt, &health.LastSuccessAt, &health.Error); err != nil {
+			return nil, err
+		}
+		canonical := canonicalSourceName(source)
+		merged := out[canonical]
+		if health.LastAttemptAt >= merged.LastAttemptAt {
+			merged.Error = health.Error
+		}
+		merged.LastAttemptAt = max(merged.LastAttemptAt, health.LastAttemptAt)
+		merged.LastSuccessAt = max(merged.LastSuccessAt, health.LastSuccessAt)
+		out[canonical] = merged
+	}
+	return out, rows.Err()
+}
+
 // LastRefreshStartedMs returns the exact wall-clock start time (ms) of the
 // previous successful refresh for source, or nil when none is recorded.
 func (s *Store) LastRefreshStartedMs(source string) (*int64, error) {
@@ -152,15 +262,23 @@ func (s *Store) lastRefreshStartedMs(source string) (*int64, error) {
 		return nil, err
 	}
 	defer db.Close()
-	var value int64
-	err = db.QueryRow("SELECT last_refresh_started_ms FROM source_refresh_state WHERE source = ?1", source).Scan(&value)
+	var value sql.NullInt64
+	if canonicalSourceName(source) == "antigravity" {
+		err = db.QueryRow(`SELECT MAX(last_refresh_started_ms) FROM source_refresh_state
+            WHERE source IN ('antigravity', 'antigravity-cli', 'antigravity-desktop', 'antigravity-ide')`).Scan(&value)
+	} else {
+		err = db.QueryRow("SELECT last_refresh_started_ms FROM source_refresh_state WHERE source = ?1", source).Scan(&value)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &value, nil
+	if !value.Valid {
+		return nil, nil
+	}
+	return &value.Int64, nil
 }
 
 // DefaultSince is where an incremental refresh starts: just before the
@@ -176,7 +294,7 @@ func (s *Store) DefaultSince(source string, requested *time.Time) (*time.Time, e
 	if err != nil {
 		return nil, err
 	}
-	if startedMs != nil {
+	if startedMs != nil && *startedMs > 0 {
 		started := time.UnixMilli(*startedMs).Local()
 		d := time.Date(started.Year(), started.Month(), started.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -refreshSlackDays)
 		inferred = &d
@@ -185,9 +303,6 @@ func (s *Store) DefaultSince(source string, requested *time.Time) (*time.Time, e
 		inferred = &d
 	}
 	if requested == nil {
-		return inferred, nil
-	}
-	if inferred != nil && requested.Before(*inferred) {
 		return inferred, nil
 	}
 	return requested, nil
@@ -212,12 +327,15 @@ func (s *Store) IngestMessages(messages []provider.UnifiedMessage, cost CostFunc
 	affected := map[string]bool{}
 	now := time.Now().UnixMilli()
 	for _, message := range messages {
-		changed, err := upsertMessage(tx, message, cost)
+		changed, oldDate, err := upsertMessage(tx, message, cost)
 		if err != nil {
 			return nil, err
 		}
 		if changed {
 			affected[message.Date] = true
+			if oldDate != "" && oldDate != message.Date {
+				affected[oldDate] = true
+			}
 		}
 	}
 	sources := map[string]bool{}
@@ -228,7 +346,7 @@ func (s *Store) IngestMessages(messages []provider.UnifiedMessage, cost CostFunc
 		return nil, err
 	}
 	for date := range affected {
-		if err := rebuildDaily(tx, date, now); err != nil {
+		if err := RebuildDaily(tx, date, now); err != nil {
 			return nil, err
 		}
 	}
@@ -288,12 +406,15 @@ func (s *Store) ReplaceSessionsMessages(messages []provider.UnifiedMessage, cost
 	}
 	now := time.Now().UnixMilli()
 	for _, message := range messages {
-		changed, err := upsertMessage(tx, message, cost)
+		changed, oldDate, err := upsertMessage(tx, message, cost)
 		if err != nil {
 			return nil, err
 		}
 		if changed {
 			affected[message.Date] = true
+			if oldDate != "" && oldDate != message.Date {
+				affected[oldDate] = true
+			}
 		}
 	}
 	sources := map[string]bool{}
@@ -304,7 +425,7 @@ func (s *Store) ReplaceSessionsMessages(messages []provider.UnifiedMessage, cost
 		return nil, err
 	}
 	for date := range affected {
-		if err := rebuildDaily(tx, date, now); err != nil {
+		if err := RebuildDaily(tx, date, now); err != nil {
 			return nil, err
 		}
 	}
@@ -374,12 +495,15 @@ func (s *Store) ReplaceParsedSessions(messages []provider.UnifiedMessage, cost C
 	}
 
 	for _, message := range messages {
-		changed, err := upsertMessage(tx, message, cost)
+		changed, oldDate, err := upsertMessage(tx, message, cost)
 		if err != nil {
 			return nil, err
 		}
 		if changed {
 			affected[message.Date] = true
+			if oldDate != "" && oldDate != message.Date {
+				affected[oldDate] = true
+			}
 		}
 	}
 	sources := map[string]bool{}
@@ -391,7 +515,7 @@ func (s *Store) ReplaceParsedSessions(messages []provider.UnifiedMessage, cost C
 	}
 	now := time.Now().UnixMilli()
 	for date := range affected {
-		if err := rebuildDaily(tx, date, now); err != nil {
+		if err := RebuildDaily(tx, date, now); err != nil {
 			return nil, err
 		}
 	}
@@ -442,6 +566,59 @@ func (s *Store) MarkMigration(name string) error {
 	_, err = db.Exec(`INSERT INTO app_state (key, value) VALUES (?1, ?2)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, name, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+func (s *Store) LoadFileCursors(parserVersion string) (map[string]FileCursor, error) {
+	db, err := s.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT path, mtime_ns, size, byte_offset FROM scanned_files WHERE parser_version = ?1`, parserVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]FileCursor{}
+	for rows.Next() {
+		cursor := FileCursor{ParserVersion: parserVersion}
+		if err := rows.Scan(&cursor.Path, &cursor.MtimeNs, &cursor.Size, &cursor.ByteOffset); err != nil {
+			return nil, err
+		}
+		out[cursor.Path] = cursor
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveFileCursors(cursors []FileCursor) error {
+	if len(cursors) == 0 {
+		return nil
+	}
+	db, err := s.Open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO scanned_files (path, mtime_ns, size, byte_offset, parser_version)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(path) DO UPDATE SET mtime_ns = excluded.mtime_ns, size = excluded.size,
+            byte_offset = excluded.byte_offset, parser_version = excluded.parser_version`)
+	if err != nil {
+		return err
+	}
+	for _, cursor := range cursors {
+		if _, err := stmt.Exec(cursor.Path, cursor.MtimeNs, cursor.Size, cursor.ByteOffset, cursor.ParserVersion); err != nil {
+			stmt.Close()
+			return err
+		}
+	}
+	stmt.Close()
+	return tx.Commit()
 }
 
 // ReplaceSourceMessages replaces one source's ledger rows, in range or all.
@@ -507,12 +684,15 @@ func (s *Store) ReplaceSourceMessages(source string, from, to *time.Time, messag
 
 	now := time.Now().UnixMilli()
 	for _, message := range messages {
-		changed, err := upsertMessage(tx, message, cost)
+		changed, oldDate, err := upsertMessage(tx, message, cost)
 		if err != nil {
 			return nil, err
 		}
 		if changed {
 			affected[message.Date] = true
+			if oldDate != "" && oldDate != message.Date {
+				affected[oldDate] = true
+			}
 		}
 	}
 	sources := map[string]bool{source: true}
@@ -520,7 +700,7 @@ func (s *Store) ReplaceSourceMessages(source string, from, to *time.Time, messag
 		return nil, err
 	}
 	for date := range affected {
-		if err := rebuildDaily(tx, date, now); err != nil {
+		if err := RebuildDaily(tx, date, now); err != nil {
 			return nil, err
 		}
 	}
@@ -541,7 +721,7 @@ func sourceArgs(source string) []any {
 	return []any{source}
 }
 
-func upsertMessage(tx *sql.Tx, message provider.UnifiedMessage, cost CostFunc) (bool, error) {
+func upsertMessage(tx *sql.Tx, message provider.UnifiedMessage, cost CostFunc) (bool, string, error) {
 	client := message.ClientDetail
 	if client == "" {
 		client = message.Client
@@ -557,8 +737,6 @@ func upsertMessage(tx *sql.Tx, message provider.UnifiedMessage, cost CostFunc) (
 	} else {
 		price = 0
 	}
-	// A stored cost above 0 is a fact: the first sync and every later ingests
-	// keep it byte for byte unless the message's model itself changed.
 	var oldCost float64
 	var oldUnpriced int
 	var oldCanonical, oldModel, oldProvider, oldSession, oldDate, oldPricingDay, oldParser string
@@ -572,11 +750,13 @@ func upsertMessage(tx *sql.Tx, message provider.UnifiedMessage, cost CostFunc) (
 		&oldModel, &oldProvider, &oldSession, &oldTimestamp, &oldDate, &oldInput, &oldOutput,
 		&oldCacheRead, &oldCacheWrite, &oldReasoning, &oldTotal, &oldPricingDay, &oldParser, &oldServed)
 	exists := err == nil
+	oldDateValue := ""
 	if exists {
-		// A stored price is a fact until reprice --apply, even when the model
-		// identity was corrected (an unversioned Antigravity family merging
-		// into its dated model).
-		if oldUnpriced == 0 && oldCost > 0 {
+		oldDateValue = oldDate
+		tokensUnchanged := oldInput == message.Tokens.Input && oldOutput == message.Tokens.Output &&
+			oldCacheRead == message.Tokens.CacheRead && oldCacheWrite == message.Tokens.CacheWrite &&
+			oldReasoning == message.Tokens.Reasoning && oldTotal == message.TotalTokens()
+		if oldUnpriced == 0 && oldCost > 0 && tokensUnchanged {
 			price = oldCost
 			unpriced = 0
 		}
@@ -585,13 +765,11 @@ func upsertMessage(tx *sql.Tx, message provider.UnifiedMessage, cost CostFunc) (
 			served = oldServed.String
 		}
 		if oldModel == message.ModelID && oldProvider == message.ProviderID && oldSession == message.SessionID &&
-			oldTimestamp == message.Timestamp && oldDate == message.Date && oldInput == message.Tokens.Input &&
-			oldOutput == message.Tokens.Output && oldCacheRead == message.Tokens.CacheRead &&
-			oldCacheWrite == message.Tokens.CacheWrite && oldReasoning == message.Tokens.Reasoning &&
-			oldTotal == message.TotalTokens() && oldPricingDay == message.PricingDay &&
+			oldTimestamp == message.Timestamp && oldDate == message.Date && tokensUnchanged &&
+			oldPricingDay == message.PricingDay &&
 			oldParser == message.ParserVersion && served == message.ServedModel &&
 			oldCanonical == canonical && oldCost == price && oldUnpriced == unpriced {
-			return false, nil
+			return false, "", nil
 		}
 	}
 	_, err = tx.Exec(`INSERT INTO usage_messages (
@@ -623,9 +801,9 @@ func upsertMessage(tx *sql.Tx, message provider.UnifiedMessage, cost CostFunc) (
 		message.Tokens.CacheRead, message.Tokens.CacheWrite, message.Tokens.Reasoning,
 		message.TotalTokens(), price, message.PricingDay, message.ParserVersion, nullableString(message.ServedModel), unpriced)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return true, nil
+	return true, oldDateValue, nil
 }
 
 func nullableString(value string) any {
@@ -638,49 +816,68 @@ func nullableString(value string) any {
 // collapseCrossClientDuplicates keeps the widest observation of a message that
 // Antigravity recorded under several runtimes.
 func collapseCrossClientDuplicates(tx *sql.Tx, sources map[string]bool, affected map[string]bool) error {
-	const survivors = `SELECT rowid FROM (
-        SELECT rowid, ROW_NUMBER() OVER (
-            PARTITION BY message_key
-            ORDER BY total_tokens DESC, client ASC, rowid ASC
-        ) AS rn
-        FROM usage_messages WHERE source = ?1
-    ) WHERE rn = 1`
-	for source := range sources {
-		if source != "antigravity" {
-			continue
+	if !sources["antigravity"] || len(affected) == 0 {
+		return nil
+	}
+	dates := make([]string, 0, len(affected))
+	for date := range affected {
+		dates = append(dates, date)
+	}
+	sort.Strings(dates)
+	for start := 0; start < len(dates); start += 400 {
+		end := start + 400
+		if end > len(dates) {
+			end = len(dates)
 		}
-		rows, err := tx.Query("SELECT DISTINCT date FROM usage_messages WHERE source = ?1 AND rowid NOT IN ("+survivors+")", source)
-		if err != nil {
+		placeholders := make([]string, end-start)
+		args := make([]any, 0, end-start+1)
+		args = append(args, "antigravity")
+		for i, date := range dates[start:end] {
+			placeholders[i] = "?" + strconv.Itoa(i+2)
+			args = append(args, date)
+		}
+		scope := "source = ?1 AND date IN (" + strings.Join(placeholders, ",") + ")"
+		survivors := `SELECT rowid FROM (
+            SELECT rowid, ROW_NUMBER() OVER (
+                PARTITION BY message_key
+                ORDER BY total_tokens DESC, client ASC, rowid ASC
+            ) AS rn
+            FROM usage_messages WHERE ` + scope + `
+        ) WHERE rn = 1`
+		if _, err := tx.Exec("DELETE FROM usage_messages WHERE "+scope+" AND rowid NOT IN ("+survivors+")", args...); err != nil {
 			return err
-		}
-		var dates []string
-		for rows.Next() {
-			var date string
-			if err := rows.Scan(&date); err != nil {
-				rows.Close()
-				return err
-			}
-			dates = append(dates, date)
-		}
-		rows.Close()
-		if len(dates) == 0 {
-			continue
-		}
-		if _, err := tx.Exec("DELETE FROM usage_messages WHERE source = ?1 AND rowid NOT IN ("+survivors+")", source); err != nil {
-			return err
-		}
-		for _, date := range dates {
-			affected[date] = true
 		}
 	}
 	return nil
 }
 
-func rebuildDaily(tx *sql.Tx, date string, now int64) error {
+const dedupedDaySQL = `WITH filtered AS (
+        SELECT date, %s AS source, session_id, message_key, provider_id, canonical_model_id,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+            total_tokens, cost_usd, rowid AS source_rowid,
+            %s AS source_rank
+        FROM usage_messages WHERE date = ?1
+    ), ranked AS (
+        SELECT filtered.*, ROW_NUMBER() OVER (
+            PARTITION BY source, message_key
+            ORDER BY source_rank, total_tokens DESC, source_rowid DESC
+        ) AS rn
+        FROM filtered
+    )
+    SELECT date, source, session_id, message_key, provider_id, canonical_model_id,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+        total_tokens, cost_usd
+    FROM ranked WHERE source <> 'antigravity' OR rn = 1`
+
+func RebuildDaily(tx *sql.Tx, date string, now int64) error {
 	if _, err := tx.Exec("DELETE FROM daily_model_usage WHERE date = ?1", date); err != nil {
 		return err
 	}
-	_, err := tx.Exec(fmt.Sprintf(`INSERT INTO daily_model_usage (
+	if _, err := tx.Exec("DELETE FROM daily_session_usage WHERE date = ?1", date); err != nil {
+		return err
+	}
+	deduped := fmt.Sprintf(dedupedDaySQL, CanonicalSourceSQL, CanonicalSourceRankSQL)
+	if _, err := tx.Exec(`INSERT INTO daily_model_usage (
         date, source, provider_id, model_id,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
         reasoning_tokens, total_tokens, cost_usd, message_count, session_count, updated_at
@@ -689,17 +886,14 @@ func rebuildDaily(tx *sql.Tx, date string, now int64) error {
         SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens),
         SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd), COUNT(*),
         COUNT(DISTINCT session_id), ?2
-    FROM (
-        SELECT date, %s AS source, session_id, message_key,
-            MAX(provider_id) AS provider_id, MAX(canonical_model_id) AS canonical_model_id,
-            MAX(input_tokens) AS input_tokens, MAX(output_tokens) AS output_tokens,
-            MAX(cache_read_tokens) AS cache_read_tokens, MAX(cache_write_tokens) AS cache_write_tokens,
-            MAX(reasoning_tokens) AS reasoning_tokens, MAX(total_tokens) AS total_tokens,
-            MAX(cost_usd) AS cost_usd
-        FROM usage_messages WHERE date = ?1
-        GROUP BY date, %s, session_id, message_key
-    )
-    GROUP BY date, source, provider_id, canonical_model_id`, canonicalSourceSQL, canonicalSourceSQL), date, now)
+    FROM (`+deduped+`)
+    GROUP BY date, source, provider_id, canonical_model_id`, date, now); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`INSERT INTO daily_session_usage (date, source, model_id, session_id, message_count)
+    SELECT date, source, canonical_model_id, session_id, COUNT(*)
+    FROM (`+deduped+`)
+    GROUP BY date, source, canonical_model_id, session_id`, date)
 	return err
 }
 
@@ -710,7 +904,11 @@ func ensureUsageSchema(db *sql.DB, path string) error {
 	_ = db.QueryRow("PRAGMA user_version").Scan(&userVersion)
 
 	if tableCount > 0 && userVersion < 7 {
-		if err := backupDatabase(db, path, ".pre-0.7."); err != nil {
+		if _, err := BackupDatabase(db, path, ".pre-0.7."); err != nil {
+			return err
+		}
+	} else if tableCount > 0 && userVersion < 8 {
+		if _, err := BackupDatabase(db, path, ".pre-0.8."); err != nil {
 			return err
 		}
 	}
@@ -734,13 +932,103 @@ func ensureUsageSchema(db *sql.DB, path string) error {
 			return err
 		}
 	}
-	if _, err := db.Exec("PRAGMA user_version = 7;"); err != nil {
+	cacheSetColumnsAdded := false
+	if !columnPresent(db, "model_price_periods", "cache_read_set") {
+		if _, err := db.Exec("ALTER TABLE model_price_periods ADD COLUMN cache_read_set INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			return err
+		}
+		cacheSetColumnsAdded = true
+	}
+	if !columnPresent(db, "model_price_periods", "cache_write_set") {
+		if _, err := db.Exec("ALTER TABLE model_price_periods ADD COLUMN cache_write_set INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			return err
+		}
+		cacheSetColumnsAdded = true
+	}
+	if cacheSetColumnsAdded {
+		if _, err := db.Exec(`INSERT INTO app_state (key, value) VALUES (?1, 'pending')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`, PriceCacheSetMigrationKey); err != nil {
+			return err
+		}
+	}
+	if !columnPresent(db, "source_refresh_state", "last_attempt_at") {
+		if _, err := db.Exec("ALTER TABLE source_refresh_state ADD COLUMN last_attempt_at INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			return err
+		}
+	}
+	if !columnPresent(db, "source_refresh_state", "last_success_at") {
+		if _, err := db.Exec("ALTER TABLE source_refresh_state ADD COLUMN last_success_at INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			return err
+		}
+	}
+	if !columnPresent(db, "source_refresh_state", "error") {
+		if _, err := db.Exec("ALTER TABLE source_refresh_state ADD COLUMN error TEXT NOT NULL DEFAULT '';"); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_usage_messages_unpriced ON usage_messages(canonical_model_id, date) WHERE unpriced = 1;"); err != nil {
+		return err
+	}
+	if err := rebuildMissingRollups(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec("PRAGMA user_version = 8;"); err != nil {
 		return err
 	}
 	if err := backfillServedModels(db, path); err != nil {
 		return err
 	}
 	return refreshCanonicalModelIDs(db)
+}
+
+const canonicalModelVersion = "modelid-v1"
+
+func canonicalModelIDsCurrent(db *sql.DB) bool {
+	var value string
+	if err := db.QueryRow("SELECT value FROM app_state WHERE key = 'canonical_model_version'").Scan(&value); err != nil {
+		return false
+	}
+	return value == canonicalModelVersion
+}
+
+func rebuildMissingRollups(db *sql.DB) error {
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM daily_session_usage").Scan(&count); err != nil || count > 0 {
+		return err
+	}
+	rows, err := db.Query("SELECT DISTINCT date FROM usage_messages ORDER BY date")
+	if err != nil {
+		return err
+	}
+	var dates []string
+	for rows.Next() {
+		var date string
+		if err := rows.Scan(&date); err != nil {
+			rows.Close()
+			return err
+		}
+		dates = append(dates, date)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(dates) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, date := range dates {
+		if err := RebuildDaily(tx, date, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func columnPresent(db *sql.DB, table, column string) bool {
@@ -751,7 +1039,7 @@ func columnPresent(db *sql.DB, table, column string) bool {
 
 // backupDatabase writes a WAL-safe copy next to the database with mode 0600.
 // An existing backup of the same instant is never overwritten.
-func backupDatabase(db *sql.DB, path, marker string) error {
+func BackupDatabase(db *sql.DB, path, marker string) (string, error) {
 	stamp := time.Now().Format("20060102-150405")
 	base := fmt.Sprintf("%s%s%s.bak", path, marker, stamp)
 	target := base
@@ -763,9 +1051,9 @@ func backupDatabase(db *sql.DB, path, marker string) error {
 	}
 	quoted := strings.ReplaceAll(target, "'", "''")
 	if _, err := db.Exec("VACUUM INTO '" + quoted + "'"); err != nil {
-		return err
+		return "", err
 	}
-	return os.Chmod(target, 0o600)
+	return target, os.Chmod(target, 0o600)
 }
 
 func backfillServedModels(db *sql.DB, usagePath string) error {
@@ -774,8 +1062,8 @@ func backfillServedModels(db *sql.DB, usagePath string) error {
 		return nil
 	}
 	var pending int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM usage_messages WHERE source IN ('antigravity', 'antigravity-cli', 'antigravity-desktop', 'antigravity-ide') AND (served_model IS NULL OR served_model = '') LIMIT 1`).Scan(&pending)
-	if pending == 0 {
+	err := db.QueryRow(`SELECT 1 FROM usage_messages WHERE source IN ('antigravity', 'antigravity-cli', 'antigravity-desktop', 'antigravity-ide') AND (served_model IS NULL OR served_model = '') LIMIT 1`).Scan(&pending)
+	if err != nil {
 		return nil
 	}
 	escaped := strings.ReplaceAll(cachePath, "'", "''")
@@ -783,7 +1071,7 @@ func backfillServedModels(db *sql.DB, usagePath string) error {
 		return nil
 	}
 	defer db.Exec("DETACH DATABASE ag_cache;")
-	_, err := db.Exec(`UPDATE usage_messages
+	_, err = db.Exec(`UPDATE usage_messages
 SET served_model = (
     SELECT su.served_model FROM ag_cache.session_usage su
     WHERE su.session_id = usage_messages.session_id AND su.timestamp = usage_messages.timestamp_ms LIMIT 1
@@ -793,8 +1081,10 @@ WHERE source IN ('antigravity', 'antigravity-cli', 'antigravity-desktop', 'antig
 	return err
 }
 
-// refreshCanonicalModelIDs re-derives the stored canonical id once per open.
 func refreshCanonicalModelIDs(db *sql.DB) error {
+	if canonicalModelIDsCurrent(db) {
+		return nil
+	}
 	rows, err := db.Query("SELECT DISTINCT model_id, canonical_model_id FROM usage_messages")
 	if err != nil {
 		return err
@@ -812,7 +1102,7 @@ func refreshCanonicalModelIDs(db *sql.DB) error {
 	}
 	rows.Close()
 	if len(changes) == 0 {
-		return nil
+		return markCanonicalModelIDs(db)
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -838,11 +1128,21 @@ func refreshCanonicalModelIDs(db *sql.DB) error {
 	}
 	now := time.Now().UnixMilli()
 	for date := range affected {
-		if err := rebuildDaily(tx, date, now); err != nil {
+		if err := RebuildDaily(tx, date, now); err != nil {
 			return err
 		}
 	}
+	if _, err := tx.Exec(`INSERT INTO app_state (key, value) VALUES ('canonical_model_version', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`, canonicalModelVersion); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func markCanonicalModelIDs(db *sql.DB) error {
+	_, err := db.Exec(`INSERT INTO app_state (key, value) VALUES ('canonical_model_version', ?1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`, canonicalModelVersion)
+	return err
 }
 
 const usageSchemaSQL = `
@@ -874,7 +1174,8 @@ CREATE INDEX IF NOT EXISTS idx_usage_messages_source_date ON usage_messages(sour
 CREATE INDEX IF NOT EXISTS idx_usage_messages_source_date_canonical ON usage_messages(source, date, canonical_model_id);
 CREATE INDEX IF NOT EXISTS idx_usage_messages_source_parser_version ON usage_messages(source, parser_version);
 CREATE INDEX IF NOT EXISTS idx_usage_messages_session ON usage_messages(source, client, session_id);
-CREATE INDEX IF NOT EXISTS idx_usage_messages_zero_cost ON usage_messages(date, source) WHERE cost_usd <= 0 AND total_tokens > 0;
+CREATE INDEX IF NOT EXISTS idx_usage_messages_canonical_date ON usage_messages(canonical_model_id, date, source, session_id);
+CREATE INDEX IF NOT EXISTS idx_usage_messages_session_covering ON usage_messages(date, source, session_id);
 
 CREATE TABLE IF NOT EXISTS daily_model_usage (
     date TEXT NOT NULL,
@@ -895,23 +1196,31 @@ CREATE TABLE IF NOT EXISTS daily_model_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_daily_model_usage_date ON daily_model_usage(date);
 
-CREATE TABLE IF NOT EXISTS source_refresh_state (
-    source TEXT PRIMARY KEY,
-    last_refresh_started_ms INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS daily_session_usage (
+    date TEXT NOT NULL,
+    source TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    message_count INTEGER NOT NULL,
+    PRIMARY KEY (date, source, model_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_session_usage_date ON daily_session_usage(date);
+
+CREATE TABLE IF NOT EXISTS scanned_files (
+    path TEXT PRIMARY KEY,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    parser_version TEXT NOT NULL,
+    state_json TEXT
 );
 
-CREATE TABLE IF NOT EXISTS daily_pricing_snapshots (
-    date TEXT NOT NULL,
-    provider_id TEXT NOT NULL,
-    model_id TEXT NOT NULL,
-    input_cost_per_token REAL NOT NULL,
-    output_cost_per_token REAL NOT NULL,
-    cache_read_input_token_cost REAL,
-    cache_creation_input_token_cost REAL,
-    captured_at INTEGER NOT NULL,
-    pricing_source TEXT NOT NULL,
-    pricing_version TEXT NOT NULL,
-    PRIMARY KEY (date, provider_id, model_id)
+CREATE TABLE IF NOT EXISTS source_refresh_state (
+    source TEXT PRIMARY KEY,
+    last_refresh_started_ms INTEGER NOT NULL,
+    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_success_at INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS model_price_periods (
@@ -922,6 +1231,8 @@ CREATE TABLE IF NOT EXISTS model_price_periods (
     output_rate REAL NOT NULL,
     cache_read_rate REAL NOT NULL,
     cache_write_rate REAL NOT NULL,
+    cache_read_set INTEGER NOT NULL DEFAULT 0,
+    cache_write_set INTEGER NOT NULL DEFAULT 0,
     tier TEXT,
     source TEXT,
     PRIMARY KEY (model, effective_from)
@@ -953,28 +1264,55 @@ func (s *Store) LoadDailyRows(from *time.Time, to *time.Time, sources []string) 
 		return nil, err
 	}
 	defer db.Close()
-	sqlText := "SELECT date, " + canonicalSourceSQL + " AS source, provider_id, model_id, SUM(input_tokens), SUM(output_tokens), " +
+	sqlText := "SELECT date, " + CanonicalSourceSQL + " AS source, SUM(input_tokens), SUM(output_tokens), " +
 		"SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd), " +
-		"SUM(message_count), SUM(session_count) FROM daily_model_usage WHERE 1=1"
+		"SUM(message_count) FROM daily_model_usage WHERE 1=1"
 	args := []any{}
 	sqlText, args = appendRangeAndSources(sqlText, args, from, to, sources)
-	sqlText += " GROUP BY date, " + canonicalSourceSQL + ", provider_id, model_id ORDER BY date ASC, SUM(cost_usd) DESC"
+	sqlText += " GROUP BY date, " + CanonicalSourceSQL + " ORDER BY date ASC, SUM(cost_usd) DESC"
 	rows, err := db.Query(sqlText, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []DailyUsageRow
+	out := []DailyUsageRow{}
 	for rows.Next() {
 		var row DailyUsageRow
-		if err := rows.Scan(&row.Date, &row.Source, &row.ProviderID, &row.ModelID, &row.InputTokens, &row.OutputTokens,
+		if err := rows.Scan(&row.Date, &row.Source, &row.InputTokens, &row.OutputTokens,
 			&row.CacheReadTokens, &row.CacheWriteTokens, &row.ReasoningTokens, &row.TotalTokens, &row.CostUSD,
-			&row.MessageCount, &row.SessionCount); err != nil {
+			&row.MessageCount); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sessionQuery := "SELECT date, " + CanonicalSourceSQL + " AS source, COUNT(DISTINCT session_id) FROM usage_messages WHERE 1=1"
+	sessionArgs := []any{}
+	sessionQuery, sessionArgs = appendRangeAndSources(sessionQuery, sessionArgs, from, to, sources)
+	sessionQuery += " GROUP BY date, " + CanonicalSourceSQL
+	sessionRows, err := db.Query(sessionQuery, sessionArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer sessionRows.Close()
+	sessions := map[string]int64{}
+	for sessionRows.Next() {
+		var date, source string
+		var count int64
+		if err := sessionRows.Scan(&date, &source, &count); err != nil {
+			return nil, err
+		}
+		sessions[date+"\x00"+source] = count
+	}
+	if err := sessionRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].SessionCount = sessions[out[i].Date+"\x00"+out[i].Source]
+	}
+	return out, nil
 }
 
 func appendSources(sqlText string, args []any, sources []string) (string, []any) {
@@ -1022,13 +1360,27 @@ func (s *Store) LoadRawModelsForDate(date string) ([]RawModelRow, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT `+canonicalSourceSQL+` AS source,
-        COALESCE(NULLIF(served_model, ''), model_id) AS raw_model_id, model_id AS tier_model_id,
-        MAX(canonical_model_id), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
-        SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd), COUNT(*), COUNT(DISTINCT session_id)
+	rows, err := db.Query(`WITH filtered AS (
+        SELECT rowid, `+CanonicalSourceSQL+` AS canonical_source,
+            COALESCE(NULLIF(served_model, ''), model_id) AS raw_model_id, model_id AS tier_model_id,
+            canonical_model_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            reasoning_tokens, total_tokens, cost_usd, session_id, message_key,
+            `+CanonicalSourceRankSQL+` AS source_rank
         FROM usage_messages WHERE date = ?1
-        GROUP BY `+canonicalSourceSQL+`, COALESCE(NULLIF(served_model, ''), model_id), model_id
-        ORDER BY total_tokens DESC, cost_usd DESC`, date)
+    ), ranked AS (
+        SELECT filtered.*, ROW_NUMBER() OVER (
+            PARTITION BY canonical_source, message_key
+            ORDER BY source_rank, total_tokens DESC, rowid DESC
+        ) AS rn
+        FROM filtered
+    )
+    SELECT canonical_source AS source, raw_model_id, tier_model_id,
+        MAX(canonical_model_id), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
+        SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd),
+        COUNT(*), COUNT(DISTINCT session_id)
+    FROM ranked WHERE canonical_source <> 'antigravity' OR rn = 1
+    GROUP BY canonical_source, raw_model_id, tier_model_id
+    ORDER BY total_tokens DESC, cost_usd DESC`, date)
 	if err != nil {
 		return nil, err
 	}
@@ -1046,28 +1398,6 @@ func (s *Store) LoadRawModelsForDate(date string) ([]RawModelRow, error) {
 	return out, rows.Err()
 }
 
-// Rows with a usage rollup for the range, newest first.
-func (s *Store) LoadDailyRowsRaw() ([]string, error) {
-	db, err := s.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	rows, err := db.Query("SELECT DISTINCT date FROM usage_messages ORDER BY date ASC")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var dates []string
-	for rows.Next() {
-		var date string
-		if rows.Scan(&date) == nil {
-			dates = append(dates, date)
-		}
-	}
-	return dates, rows.Err()
-}
-
 // LoadSummaryCounts counts de-duplicated messages and sessions.
 func (s *Store) LoadSummaryCounts(from, to *time.Time, sources []string) (int, int, error) {
 	db, err := s.Open()
@@ -1076,10 +1406,10 @@ func (s *Store) LoadSummaryCounts(from, to *time.Time, sources []string) (int, i
 	}
 	defer db.Close()
 	query := "SELECT COUNT(*), COUNT(DISTINCT source || '::' || session_id) FROM (" +
-		"SELECT date, " + canonicalSourceSQL + " AS source, session_id, message_key FROM usage_messages WHERE 1=1"
+		"SELECT date, " + CanonicalSourceSQL + " AS source, session_id, message_key FROM usage_messages WHERE 1=1"
 	args := []any{}
 	query, args = appendRangeAndSources(query, args, from, to, sources)
-	query += " GROUP BY date, " + canonicalSourceSQL + ", session_id, message_key)"
+	query += " GROUP BY date, " + CanonicalSourceSQL + ", message_key)"
 	var messages, sessions int
 	err = db.QueryRow(query, args...).Scan(&messages, &sessions)
 	return messages, sessions, err
@@ -1098,7 +1428,7 @@ func (s *Store) LoadDashboardDays(from, to *time.Time, sources []string) ([]Dail
 	dailyArgs := []any{}
 	dailyQuery, dailyArgs = appendRangeAndSources(dailyQuery, dailyArgs, from, to, sources)
 	dailyQuery += " GROUP BY date ORDER BY date ASC"
-	messageQuery := `SELECT date, COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+	messageQuery := `SELECT date, COUNT(DISTINCT ` + CanonicalSourceSQL + ` || '::' || session_id)
         FROM usage_messages WHERE 1=1`
 	messageArgs := []any{}
 	messageQuery, messageArgs = appendRangeAndSources(messageQuery, messageArgs, from, to, sources)
@@ -1152,7 +1482,7 @@ func (s *Store) LoadProviderSummaries(from, to *time.Time, sources []string) ([]
 	dailyArgs := []any{}
 	dailyQuery, dailyArgs = appendRangeAndSources(dailyQuery, dailyArgs, from, to, sources)
 	dailyQuery += " GROUP BY source"
-	messageQuery := `SELECT ` + canonicalSourceSQL + ` AS source, COUNT(DISTINCT session_id)
+	messageQuery := `SELECT ` + CanonicalSourceSQL + ` AS source, COUNT(DISTINCT session_id)
         FROM usage_messages WHERE 1=1`
 	messageArgs := []any{}
 	messageQuery, messageArgs = appendRangeAndSources(messageQuery, messageArgs, from, to, sources)
@@ -1220,14 +1550,15 @@ func (s *Store) LoadModelSummaries(from, to *time.Time, sources []string) ([]str
 	query := `WITH filtered AS (
         SELECT rowid, canonical_model_id, provider_id, session_id, cost_usd, total_tokens,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, client, message_key,
-            ` + canonicalSourceSQL + ` AS canonical_source
+            ` + CanonicalSourceSQL + ` AS canonical_source,
+            ` + CanonicalSourceRankSQL + ` AS source_rank
         FROM usage_messages WHERE 1=1`
 	args := []any{}
 	query, args = appendRangeAndSources(query, args, from, to, sources)
 	query += `), ranked AS (
         SELECT filtered.*, ROW_NUMBER() OVER (
             PARTITION BY canonical_source, message_key
-            ORDER BY total_tokens DESC, client ASC, rowid ASC
+            ORDER BY source_rank, total_tokens DESC, client ASC, rowid ASC
         ) AS rn
         FROM filtered
     ), deduped AS (
@@ -1296,7 +1627,7 @@ func (s *Store) LoadModelSummaries(from, to *time.Time, sources []string) ([]str
 		out = append(out, *entry)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Tokens > out[j].Tokens })
-	return out, nil
+	return out, rows.Err()
 }
 
 // CountDistinctSessionsForDate counts distinct sessions on one date.
@@ -1307,6 +1638,6 @@ func (s *Store) CountDistinctSessionsForDate(date string) (int64, error) {
 	}
 	defer db.Close()
 	var count int64
-	err = db.QueryRow("SELECT COUNT(DISTINCT "+canonicalSourceSQL+" || '::' || session_id) FROM usage_messages WHERE date = ?1", date).Scan(&count)
+	err = db.QueryRow("SELECT COUNT(DISTINCT "+CanonicalSourceSQL+" || '::' || session_id) FROM usage_messages WHERE date = ?1", date).Scan(&count)
 	return count, err
 }

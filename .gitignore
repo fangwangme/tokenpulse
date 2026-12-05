@@ -21,7 +21,6 @@ web/dist/*
 
 # Agent plans, notes, and local status
 /.agents
-/.agents/
 
 
 

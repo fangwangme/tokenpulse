@@ -17,7 +17,9 @@ import (
 )
 
 // CodexParser reads Codex rollout files, plain or zstd-compressed.
-type CodexParser struct{}
+type CodexParser struct {
+	cursorBuffer
+}
 
 const codexParserVersion = "codex-v4"
 
@@ -33,15 +35,18 @@ func (p *CodexParser) PreserveMissingSessions() bool { return true }
 
 func (p *CodexParser) SessionPaths() []string {
 	home, _ := os.UserHomeDir()
-	codexHome := os.Getenv("CODEX_HOME")
+	defaultHome := filepath.Clean(filepath.Join(home, ".codex"))
+	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
 	if codexHome == "" {
-		codexHome = filepath.Join(home, ".codex")
+		codexHome = defaultHome
+	} else if absolute, err := filepath.Abs(codexHome); err == nil {
+		codexHome = filepath.Clean(absolute)
 	}
 	paths := []string{
-		filepath.Join(home, ".codex", "sessions"),
-		filepath.Join(home, ".codex", "archived_sessions"),
+		filepath.Join(defaultHome, "sessions"),
+		filepath.Join(defaultHome, "archived_sessions"),
 	}
-	if codexHome != filepath.Join(home, ".codex") {
+	if codexHome != defaultHome {
 		paths = append(paths,
 			filepath.Join(codexHome, "sessions"),
 			filepath.Join(codexHome, "archived_sessions"),
@@ -79,17 +84,17 @@ func (u codexUsage) delta(previous codexUsage) (codexUsage, bool) {
 }
 
 func (u codexUsage) tokens() provider.TokenBreakdown {
-	cached := max64(u.cached, 0)
-	if input := max64(u.input, 0); cached > input {
+	cached := max(u.cached, 0)
+	if input := max(u.input, 0); cached > input {
 		cached = input
 	}
-	reasoning := max64(u.reasoning, 0)
-	if output := max64(u.output, 0); reasoning > output {
+	reasoning := max(u.reasoning, 0)
+	if output := max(u.output, 0); reasoning > output {
 		reasoning = output
 	}
 	tokens := provider.TokenBreakdown{
-		Input: max64(u.input-cached, 0), Output: max64(u.output-reasoning, 0),
-		CacheRead: cached, CacheWrite: max64(u.cacheWrite, 0), Reasoning: reasoning,
+		Input: max(u.input-cached, 0), Output: max(u.output-reasoning, 0),
+		CacheRead: cached, CacheWrite: max(u.cacheWrite, 0), Reasoning: reasoning,
 	}
 	// A compacted Codex step can carry only total_tokens. Keep that total
 	// visible even when every breakdown field is zero.
@@ -100,10 +105,18 @@ func (u codexUsage) tokens() provider.TokenBreakdown {
 }
 
 func (p *CodexParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl", "zst"}, since)
+		var cursors []FileCursor
+		if since != nil {
+			files, cursors = FilterChangedFiles(p.store, codexParserVersion, files)
+		} else {
+			cursors = FileCursorsFor(files, codexParserVersion)
+		}
 		all = append(all, ParseFilesParallel(files, p.parseFile)...)
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil
@@ -277,26 +290,28 @@ func codexSessionID(path string) string {
 }
 
 func extractCodexModel(primary map[string]any, fallback *map[string]any) (string, bool) {
-	source := primary
-	if source == nil {
-		source = *fallback
+	sources := []map[string]any{primary}
+	if fallback != nil && *fallback != nil {
+		sources = append(sources, *fallback)
 	}
-	if source == nil {
-		return "", false
-	}
-	for _, key := range []string{"model", "model_name"} {
-		if s, ok := source[key].(string); ok && s != "" {
-			return s, true
+	for _, source := range sources {
+		if source == nil {
+			continue
 		}
-	}
-	if info, ok := source["model_info"].(map[string]any); ok {
-		if s, ok := info["slug"].(string); ok && s != "" {
-			return s, true
+		for _, key := range []string{"model", "model_name"} {
+			if s, ok := source[key].(string); ok && s != "" {
+				return s, true
+			}
 		}
-	}
-	if payload, ok := source["payload"].(map[string]any); ok {
-		if s, ok := payload["model"].(string); ok && s != "" {
-			return s, true
+		if info, ok := source["model_info"].(map[string]any); ok {
+			if s, ok := info["slug"].(string); ok && s != "" {
+				return s, true
+			}
+		}
+		if payload, ok := source["payload"].(map[string]any); ok {
+			if s, ok := payload["model"].(string); ok && s != "" {
+				return s, true
+			}
 		}
 	}
 	return "", false
@@ -307,18 +322,18 @@ func parseCodexUsage(raw any) (codexUsage, bool) {
 	if !ok {
 		return codexUsage{}, false
 	}
-	input, ok := codexInt(value, "input_tokens", "input")
-	if !ok {
-		return codexUsage{}, false
-	}
+	input, hasInput := codexInt(value, "input_tokens", "input")
 	output, _ := codexInt(value, "output_tokens", "output")
 	cached, _ := codexInt(value, "cached_input_tokens", "cache_read_input_tokens", "cached_tokens")
 	cacheWrite, _ := codexInt(value, "cache_creation_input_tokens", "cache_write_input_tokens")
 	reasoning, _ := codexInt(value, "reasoning_output_tokens", "reasoning_tokens")
-	total, _ := codexInt(value, "total_tokens")
+	total, hasTotal := codexInt(value, "total_tokens")
+	if !hasInput && !hasTotal {
+		return codexUsage{}, false
+	}
 	return codexUsage{
-		input: max64(input, 0), output: max64(output, 0), cached: max64(cached, 0),
-		cacheWrite: max64(cacheWrite, 0), reasoning: max64(reasoning, 0), total: max64(total, 0),
+		input: max(input, 0), output: max(output, 0), cached: max(cached, 0),
+		cacheWrite: max(cacheWrite, 0), reasoning: max(reasoning, 0), total: max(total, 0),
 	}, true
 }
 

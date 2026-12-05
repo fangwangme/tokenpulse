@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -56,7 +57,7 @@ func run(args []string) error {
 		case "config":
 			return runConfig(args[1:])
 		case "usage":
-			return runUsage(args[1:], true)
+			return runUsage(args[1:])
 		case "reprice":
 			return runReprice(args[1:])
 		case "serve":
@@ -73,7 +74,7 @@ func run(args []string) error {
 			return nil
 		}
 	}
-	return runUsage(args, false)
+	return runUsage(args)
 }
 
 func printHelp() {
@@ -128,7 +129,7 @@ Options:
   -h, --help                  Print this help`)
 }
 
-func runUsage(args []string, subcommand bool) error {
+func runUsage(args []string) error {
 	flags := flag.NewFlagSet("usage", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	flags.Usage = printUsageHelp
@@ -157,8 +158,17 @@ func runUsage(args []string, subcommand bool) error {
 		fmt.Printf("tokenpulse %s\n", version.String())
 		return nil
 	}
+	if csvFormat != "" && csvFormat != "daily" && csvFormat != "models" {
+		return fmt.Errorf("unknown --csv format %q; expected daily or models", csvFormat)
+	}
+	if csvFormat != "" && jsonOut {
+		return errors.New("--csv and --json cannot be used together")
+	}
+	if rawDate != "" && !raw {
+		return errors.New("--date requires --raw")
+	}
 	if raw {
-		return runRaw(rawDate, jsonOut)
+		return runRaw(rawDate, jsonOut, noScan)
 	}
 	if logPerf {
 		// The TUI's in-process runtime reads debug mode from the environment.
@@ -179,7 +189,7 @@ func runUsageReport(since, refreshDays, csvFormat string, refreshPricing, rebuil
 	}
 	cfg, err := manager.Load()
 	if err != nil {
-		cfg = config.Default()
+		return err
 	}
 	var sinceDate *time.Time
 	if since != "" {
@@ -223,9 +233,11 @@ func runUsageReport(since, refreshDays, csvFormat string, refreshPricing, rebuil
 		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) {
 			time.Sleep(500 * time.Millisecond)
-			if current, err := client.Status(); err == nil && current.ScannedAt > 0 {
+			if current, err := client.Status(); err == nil {
 				status = current
-				break
+				if current.ScannedAt > 0 || !current.Running {
+					break
+				}
 			}
 		}
 	}
@@ -258,7 +270,7 @@ func runUsageReport(since, refreshDays, csvFormat string, refreshPricing, rebuil
 		}
 		return tui.Run(tui.Options{
 			DataDir: dataDir, Scanner: scanner, Config: cfg, ConfigManager: manager,
-			Since: outputSince, RefreshPricing: refreshPricing, NoScan: noScan || explicit,
+			Since: outputSince, NoScan: noScan || explicit, Debug: logPerf,
 		})
 	}
 
@@ -305,13 +317,17 @@ func runUsageReport(since, refreshDays, csvFormat string, refreshPricing, rebuil
 		}
 	}
 	if !scanNeeded {
-		if _, err := os.Stat(filepath.Join(dataDir, "usage.db")); err != nil {
+		usagePath := filepath.Join(dataDir, "usage.db")
+		if _, err := os.Stat(usagePath); err != nil {
 			return errors.New("no cached usage yet; run tokenpulse once without --no-scan")
+		}
+		if err := migrateUsageSchema(dataDir); err != nil {
+			return err
 		}
 		// Read the shared ledger without schema or journal writes so a scan
 		// in another process cannot block this command.
-		scanner.Store = usage.NewReadOnlyStore(filepath.Join(dataDir, "usage.db"))
-		scanner.Report = report.NewService(filepath.Join(dataDir, "usage.db"))
+		scanner.Store = usage.NewReadOnlyStore(usagePath)
+		scanner.Report = report.NewService(usagePath)
 	}
 	store := scanner.Store
 	messageCount, sessionCount, err := store.LoadSummaryCounts(outputSince, nil, scan.ProvidersFromConfig(cfg))
@@ -395,9 +411,6 @@ func buildSummary(scanner *scan.Scanner, cfg config.Config, messages, sessions i
 		})
 	}
 	result := summary.Build(daily, providers, models, messages, sessions)
-	if result.MessageCount == 0 {
-		return result, nil
-	}
 	return result, nil
 }
 
@@ -406,16 +419,8 @@ func joinSet(values map[string]bool) string {
 	for key := range values {
 		keys = append(keys, key)
 	}
-	sortStrings(keys)
+	sort.Strings(keys)
 	return strings.Join(keys, ",")
-}
-
-func sortStrings(values []string) {
-	for i := 1; i < len(values); i++ {
-		for j := i; j > 0 && values[j] < values[j-1]; j-- {
-			values[j], values[j-1] = values[j-1], values[j]
-		}
-	}
 }
 
 func outputJSON(scanner *scan.Scanner, cfg config.Config, messages, sessions int, since *time.Time) error {
@@ -525,11 +530,11 @@ func outputText(scanner *scan.Scanner, cfg config.Config, messages, sessions int
 		fmt.Fprintln(os.Stderr, "Checked providers:")
 		fmt.Fprintln(os.Stderr, " - Claude Code: ~/.claude/projects/ or ~/.claude/transcripts/")
 		fmt.Fprintln(os.Stderr, " - Codex: ~/.codex/sessions/")
-		fmt.Fprintln(os.Stderr, " - Copilot: ~/.local/share/github-copilot/events.jsonl")
+		fmt.Fprintln(os.Stderr, " - Copilot: ~/.local/share/github-copilot/ and ~/.copilot/session-state/")
 		fmt.Fprintln(os.Stderr, " - OpenCode: ~/.local/share/opencode/")
 		fmt.Fprintln(os.Stderr, " - Gemini CLI: ~/.gemini/tmp/")
 		fmt.Fprintln(os.Stderr, " - PI: ~/.pi/agent/sessions/")
-		fmt.Fprintln(os.Stderr, " - Antigravity: ~/.local/share/tokenpulse/antigravity-cache/sessions/")
+		fmt.Fprintln(os.Stderr, " - Antigravity: ~/.local/share/tokenpulse/antigravity-cache/")
 		return nil
 	}
 	printSummary(result)
@@ -610,6 +615,30 @@ func printQuotaSummary(snapshots []provider.QuotaSnapshot, mode config.QuotaDisp
 			}
 			fmt.Printf("  Account: %s\n", accountValue)
 		}
+		if snapshot.Credits != nil {
+			fmt.Printf("  Credits: %.2f used", snapshot.Credits.Used)
+			if snapshot.Credits.Limit != nil {
+				fmt.Printf(" of %.2f", *snapshot.Credits.Limit)
+			}
+			if snapshot.Credits.Currency != "" {
+				fmt.Printf(" %s", snapshot.Credits.Currency)
+			}
+			fmt.Println()
+		}
+		if len(snapshot.RateLimitResetCredits) > 0 {
+			fmt.Printf("  Banked resets: %d\n", len(snapshot.RateLimitResetCredits))
+			for _, credit := range snapshot.RateLimitResetCredits {
+				resetType := credit.ResetType
+				if resetType == "" {
+					resetType = "reset"
+				}
+				if credit.ExpiresAt != nil {
+					fmt.Printf("    - %s until %s\n", resetType, credit.ExpiresAt.Local().Format("2006-01-02 15:04"))
+				} else {
+					fmt.Printf("    - %s\n", resetType)
+				}
+			}
+		}
 		for _, window := range snapshot.Windows {
 			used := window.UsedPercent
 			remaining := used
@@ -662,7 +691,7 @@ func formatInt(value int64) string {
 	return out
 }
 
-func runRaw(date string, jsonOut bool) error {
+func runRaw(date string, jsonOut, noScan bool) error {
 	dataDir, err := paths.DataDir()
 	if err != nil {
 		return err
@@ -673,6 +702,46 @@ func runRaw(date string, jsonOut bool) error {
 		if err != nil {
 			return fmt.Errorf("Invalid date format '%s', expected YYYY-MM-DD", date)
 		}
+	}
+	if !noScan {
+		manager, err := config.New()
+		if err != nil {
+			return err
+		}
+		cfg, err := manager.Load()
+		if err != nil {
+			return err
+		}
+		client := remote.NewLocalClient(dataDir)
+		if _, err := client.Status(); err == nil {
+			if err := client.Post("/api/refresh", map[string]bool{"usage": true, "quota": false}, nil); err != nil {
+				return err
+			}
+		} else {
+			lock, err := rt.AcquireLock(dataDir)
+			if err != nil {
+				return err
+			}
+			scanner, err := scan.New(dataDir)
+			if err != nil {
+				lock.Release()
+				return err
+			}
+			err = scanner.Run(scan.Options{
+				Providers: scan.ProvidersFromConfig(cfg), ScanAntigravity: cfg.Display.ScanAntigravity,
+			})
+			lock.Release()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	usagePath := filepath.Join(dataDir, "usage.db")
+	if _, err := os.Stat(usagePath); err != nil {
+		return errors.New("no cached usage yet; run tokenpulse once without --no-scan")
+	}
+	if err := migrateUsageSchema(dataDir); err != nil {
+		return err
 	}
 	store := scanStore(dataDir)
 	rows, err := store.LoadRawModelsForDate(target.Format("2006-01-02"))
@@ -844,6 +913,18 @@ func printReprice(result pricing.RepriceReport, jsonOut bool) error {
 	return nil
 }
 
+func migrateUsageSchema(dataDir string) error {
+	lock, err := rt.AcquireLock(dataDir)
+	if errors.Is(err, rt.ErrLocked) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return usage.EnsureSchema(filepath.Join(dataDir, "usage.db"))
+}
+
 func scanStore(dataDir string) *usage.Store {
 	path := filepath.Join(dataDir, "usage.db")
 	if _, err := os.Stat(path); err != nil {
@@ -880,21 +961,28 @@ func runConfig(args []string) error {
 			return fmt.Errorf("Unknown quota provider '%s'. Configurable quota providers: %s. (Usage parsing is not configured here.)",
 				args[1], strings.Join(quota.ProviderIDs, ", "))
 		}
-		manager, err := config.New()
+		enabled := args[0] == "enable"
+		handled, err := patchRunningSettings(map[string]any{
+			"providers." + args[1] + ".enabled": enabled,
+		})
 		if err != nil {
 			return err
 		}
-		if args[0] == "enable" {
-			if err := manager.EnableProvider(args[1]); err != nil {
+		if !handled {
+			manager, err := config.New()
+			if err != nil {
 				return err
 			}
-			fmt.Printf("Quota provider '%s' enabled\n", args[1])
-		} else {
-			if err := manager.DisableProvider(args[1]); err != nil {
+			if enabled {
+				err = manager.EnableProvider(args[1])
+			} else {
+				err = manager.DisableProvider(args[1])
+			}
+			if err != nil {
 				return err
 			}
-			fmt.Printf("Quota provider '%s' disabled\n", args[1])
 		}
+		printProviderState(args[1], enabled)
 		return nil
 	case "set":
 		if len(args) < 2 {
@@ -1094,11 +1182,73 @@ func runConfigSet(setting string) error {
 	default:
 		return fmt.Errorf("Unknown setting '%s'. Available settings:\n  quota_display_mode     (used | remaining)\n  show_empty_providers   (true | false)\n  account_display        (none | plan | full)\n  theme                  (auto | dark | light)\n  auto_refresh_interval  (0 | 1 | 2 | 5 | 10 | 15 — minutes, 0 = disabled)\n  refresh_quota          (true | false)\n  notification_level     (off | in_app | terminal | system)\n  notification_sound     (chime | none | a name under /System/Library/Sounds, e.g. Hero)\n  keeper_engine          (true | false)\n  keeper_antigravity_groups (gemini_flash | all)\n  quota_provider_order   (comma-separated provider IDs)", key)
 	}
-	if err := manager.Save(&cfg); err != nil {
+	canonicalKey, canonicalValue := canonicalSetting(key, cfg)
+	handled, err := patchRunningSettings(map[string]any{canonicalKey: canonicalValue})
+	if err != nil {
 		return err
+	}
+	if !handled {
+		if err := rt.ApplyLocalSetting(&cfg, canonicalKey, canonicalValue); err != nil {
+			return err
+		}
+		if err := manager.Save(&cfg); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("%s = %s\n", key, value)
 	return nil
+}
+
+func patchRunningSettings(updates map[string]any) (bool, error) {
+	dataDir, err := paths.DataDir()
+	if err != nil {
+		return false, nil
+	}
+	client := remote.NewLocalClient(dataDir)
+	if _, err := client.Status(); err != nil {
+		return false, nil
+	}
+	if err := client.Patch("/api/settings", updates, nil); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func printProviderState(provider string, enabled bool) {
+	state := "disabled"
+	if enabled {
+		state = "enabled"
+	}
+	fmt.Printf("Quota provider '%s' %s\n", provider, state)
+}
+
+func canonicalSetting(key string, cfg config.Config) (string, any) {
+	switch key {
+	case "quota_display_mode":
+		return "display.quota_display_mode", string(cfg.Display.QuotaDisplayMode)
+	case "show_empty_providers":
+		return "display.show_empty_providers", cfg.Display.ShowEmptyProviders
+	case "account_display":
+		return "display.account_display", string(cfg.Display.AccountDisplay)
+	case "theme":
+		return "display.theme", string(cfg.Display.Theme)
+	case "auto_refresh_interval":
+		return "display.auto_refresh_secs", int(cfg.Display.AutoRefreshSecs)
+	case "keeper_engine":
+		return "keeper.enabled", cfg.Keeper.Enabled
+	case "keeper_antigravity_groups":
+		return "keeper.agents.antigravity.weekly_all_groups", cfg.Keeper.AntigravityAllGroups()
+	case "refresh_quota":
+		return "display.refresh_quota", cfg.Display.RefreshQuota
+	case "notification_level":
+		return "display.notification_level", string(cfg.Display.NotificationLevel)
+	case "notification_sound":
+		return "display.notification_sound", cfg.Display.NotificationSound
+	case "quota_provider_order":
+		return "display.quota_provider_order", cfg.Display.QuotaProviderOrder
+	default:
+		return key, nil
+	}
 }
 
 func parseBool(value string) (bool, error) {

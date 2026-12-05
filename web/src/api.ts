@@ -144,7 +144,6 @@ function normalizeUsage(payload: UsageGetPayload): UsageGetPayload {
 
 export async function pair(token: string): Promise<void> {
   await api("/api/pair", { method: "POST", body: JSON.stringify({ token }) });
-  await loadState();
 }
 
 function applySettings(values: Record<string, unknown>): void {
@@ -156,7 +155,6 @@ function applySettings(values: Record<string, unknown>): void {
       : values["display.account_display"] === "plan"
         ? "plan"
         : "full";
-  state.quotaShowAccount = state.accountDisplay !== "none";
   state.usageScanInterval = secondsToScanInterval(Number(values["display.auto_refresh_secs"] ?? 900));
   state.quotaProviders = {
     claude: values["providers.claude.enabled"] !== false,
@@ -198,25 +196,25 @@ export function loadState(): Promise<void> {
   return run;
 }
 
-interface RefreshResult {
+export interface RefreshResult {
   accepted: boolean;
   throttled: boolean;
   retryAfter: number;
 }
 
-async function manualRefresh(flags: { usage: boolean; quota: boolean }): Promise<RefreshResult> {
+async function requestRefresh(flags: { usage: boolean; quota: boolean }, auto = false): Promise<RefreshResult> {
   const result = await api<RefreshResult>("/api/refresh", {
     method: "POST",
-    body: JSON.stringify(flags),
+    body: JSON.stringify({ ...flags, auto }),
   });
-  if (result.throttled) {
+  if (result.throttled && !auto) {
     showToast(t("refresh.cached", { secs: Math.max(1, result.retryAfter) }));
   }
   return result;
 }
 
-export async function refreshUsage(): Promise<void> {
-  await manualRefresh({ usage: true, quota: false });
+export async function refreshUsage(auto = false): Promise<void> {
+  await requestRefresh({ usage: true, quota: false }, auto);
 }
 
 export async function request(message: {
@@ -230,9 +228,10 @@ export async function request(message: {
       to?: string;
       agents: string[];
       force?: boolean;
+      auto?: boolean;
     };
     if (payload.force) {
-      await refreshUsage();
+      await refreshUsage(payload.auto);
     }
     const params = new URLSearchParams({ preset: payload.preset, agents: payload.agents.join(",") });
     if (payload.from) params.set("from", payload.from);
@@ -247,11 +246,11 @@ export async function request(message: {
     return {
       date: raw.date,
       totals: raw.totals,
-      agents: raw.agents.map(
+      agents: (raw.agents ?? []).map(
         (agent): UsageDayAgent => ({
           agent: agent.agent,
           ...agent.totals,
-          models: agent.models,
+          models: agent.models ?? [],
         }),
       ),
     };
@@ -282,7 +281,7 @@ function mapQuota(raw: RawQuota): QuotaProviderState[] {
             plan: entry.snapshot.plan,
             account: entry.snapshot.account,
             fetchedAt: millis(entry.snapshot.fetchedAt) ?? Date.now(),
-            windows: entry.snapshot.windows.map((window) => ({
+            windows: (entry.snapshot.windows ?? []).map((window) => ({
               id: window.id,
               label: window.label,
               family: window.family,
@@ -308,27 +307,29 @@ function mapQuota(raw: RawQuota): QuotaProviderState[] {
   });
 }
 
-let quotaInFlight: Promise<void> | null = null;
+let quotaInFlight: Promise<RefreshResult | null> | null = null;
 let quotaLoads = 0;
 
-async function performQuotaLoad(refresh: boolean): Promise<void> {
+async function performQuotaLoad(refresh: boolean, auto = false): Promise<RefreshResult | null> {
+  let result: RefreshResult | null = null;
   if (refresh) {
-    const res = await manualRefresh({ usage: false, quota: true });
-    if (res.throttled && !res.accepted && state.quotaSnapshots.length > 0) {
-      return;
+    result = await requestRefresh({ usage: false, quota: true }, auto);
+    if (result.throttled && !result.accepted && state.quotaSnapshots.length > 0) {
+      return result;
     }
   }
   const raw = await api<RawQuota>("/api/quota");
   const providers = mapQuota(raw);
   state.quotaSnapshots = providers;
   if (raw.fetchedAt) state.quotaUpdated = raw.fetchedAt;
+  return result;
 }
 
-export function loadQuota(refresh = false): Promise<void> {
+export function loadQuota(refresh = false, auto = false): Promise<RefreshResult | null> {
   if (!refresh && quotaInFlight) return quotaInFlight;
   quotaLoads += 1;
   state.quotaLoading = true;
-  const run = performQuotaLoad(refresh).finally(() => {
+  const run = performQuotaLoad(refresh, auto).finally(() => {
     quotaLoads -= 1;
     if (quotaLoads === 0) state.quotaLoading = false;
   });
@@ -341,8 +342,8 @@ export function loadQuota(refresh = false): Promise<void> {
   return run;
 }
 
-export async function fetchQuota(refresh = false): Promise<void> {
-  return loadQuota(refresh);
+export async function fetchQuota(refresh = false, auto = false): Promise<RefreshResult | null> {
+  return loadQuota(refresh, auto);
 }
 
 export async function patchSettings(updates: Record<string, unknown>): Promise<void> {

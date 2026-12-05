@@ -14,8 +14,8 @@ pricing.
    repeatedly, then one trailing `-0`, then leading/trailing hyphens.
 7. Drop any `preview` segment wherever it sits.
 
-`pricing_key` is the same rule but keeps `preview`, because catalogs price it
-separately.
+Pricing uses the same canonical id (`pricing.md`): preview and GA spellings of
+the same model share one price period.
 
 Examples: `openai/gpt-4.1-mini-2025-04-14` → `gpt-4-1-mini`;
 `gemini-3.1-pro-preview-high` → `gemini-3-1-pro`;
@@ -41,6 +41,6 @@ everything else is `other`.
 
 Antigravity ids get spelling normalization only: lowercase, no
 `antigravity-` prefix, `.`/`_`/spaces as single hyphens. Tier words such as
-`high` and `thinking` stay; `model_id::canonical` folds them for display.
+`high` and `thinking` stay; `modelid.Canonical` folds them for display.
 Resolution of the enum/served name and unversioned families is in
 `antigravity-model-aliases.md`.

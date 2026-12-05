@@ -18,13 +18,13 @@ import (
 )
 
 type Options struct {
-	DataDir        string
-	Scanner        *scan.Scanner
-	Config         config.Config
-	ConfigManager  *config.Manager
-	Since          *time.Time
-	RefreshPricing bool
-	NoScan         bool
+	DataDir       string
+	Scanner       *scan.Scanner
+	Config        config.Config
+	ConfigManager *config.Manager
+	Since         *time.Time
+	NoScan        bool
+	Debug         bool
 }
 
 const (
@@ -83,13 +83,16 @@ type model struct {
 	eventCancel func()
 	webBusy     bool
 
-	status      string
-	statusLevel int
-	statusAt    time.Time
-	toast       string
-	toastAt     time.Time
-	refreshedAt time.Time
-	recovery    *recoveryState
+	status            string
+	statusLevel       int
+	statusAt          time.Time
+	toast             string
+	toastAt           time.Time
+	refreshedAt       time.Time
+	lastAutoRequest   time.Time
+	autoRefreshSentAt time.Time
+	autoRefreshActive bool
+	recovery          *recoveryState
 
 	preset     string
 	basePreset string
@@ -189,6 +192,7 @@ type recoveryTickMsg struct{}
 type refreshMsg struct {
 	result rt.RefreshResult
 	err    error
+	auto   bool
 }
 type webToggleMsg struct {
 	client      rt.Client
@@ -746,7 +750,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setStatus("Keeper: "+msg.err.Error(), 2)
 		} else {
-			m.keeperLog = newestFirst(msg.records)
+			m.keeperLog = msg.records
 			m.keeperLoaded = true
 		}
 		return m, nil
@@ -775,16 +779,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m, nil
-}
-
-// newestFirst converts the keeper history's old-to-new slice into the display
-// order every page expects.
-func newestFirst(records []keeper.ExecutionRecord) []keeper.ExecutionRecord {
-	out := make([]keeper.ExecutionRecord, len(records))
-	for i := range records {
-		out[len(records)-1-i] = records[i]
-	}
-	return out
 }
 
 func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
@@ -822,6 +816,18 @@ func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.status.FetchedAt != previous.FetchedAt {
 		cmds = append(cmds, m.fetchQuotaCmd())
+	}
+	if m.lastAutoRequest.IsZero() {
+		m.lastAutoRequest = time.Now()
+		if msg.status.ScannedAt > 0 {
+			m.lastAutoRequest = time.UnixMilli(msg.status.ScannedAt)
+		}
+	}
+	if m.configValue().Display.AutoRefreshSecs == 0 && !m.autoRefreshActive &&
+		time.Since(m.lastAutoRequest) >= rt.AutoRefreshInterval {
+		m.autoRefreshActive = true
+		m.autoRefreshSentAt = time.Now()
+		cmds = append(cmds, m.autoRefreshCmd())
 	}
 	cmds = append(cmds, m.statusPollCmd())
 	return m, tea.Batch(cmds...)
@@ -990,15 +996,32 @@ func (m *model) handleModelDetail(msg modelDetailMsg) (tea.Model, tea.Cmd) {
 
 func (m *model) handleRefresh(msg refreshMsg) tea.Cmd {
 	theme := m.themeCheckCmd()
+	if msg.auto {
+		m.autoRefreshActive = false
+		if msg.err != nil {
+			m.lastAutoRequest = m.autoRefreshSentAt
+		} else if msg.result.Throttled && !msg.result.Accepted {
+			retry := time.Duration(msg.result.RetryAfter) * time.Second
+			m.lastAutoRequest = m.autoRefreshSentAt.Add(-rt.AutoRefreshInterval + retry)
+		} else {
+			m.lastAutoRequest = m.autoRefreshSentAt
+		}
+	}
 	if msg.err != nil {
-		m.setStatus("Refresh: "+msg.err.Error(), 2)
+		if !msg.auto {
+			m.setStatus("Refresh: "+msg.err.Error(), 2)
+		}
 		return theme
 	}
 	if msg.result.Throttled && !msg.result.Accepted {
-		m.setStatus(fmt.Sprintf("Showing cache; retry in %ds", msg.result.RetryAfter), 1)
+		if !msg.auto {
+			m.setStatus(fmt.Sprintf("Showing cache; retry in %ds", msg.result.RetryAfter), 1)
+		}
 		return theme
 	}
-	m.setToast("Refresh complete")
+	if !msg.auto {
+		m.setToast("Refresh complete")
+	}
 	m.refreshedAt = time.Now()
 	m.refreshRangeUsage()
 	m.activityKey = ""
@@ -1161,7 +1184,7 @@ func (m *model) shiftRange(direction int) tea.Cmd {
 	if err1 != nil || err2 != nil {
 		return nil
 	}
-	length := int(to.Sub(from).Hours()/24) + 1
+	length := dayCountInclusive(from, to)
 	shift := direction * length
 	today := startOfToday()
 	newFrom := from.AddDate(0, 0, shift)
@@ -1373,7 +1396,11 @@ func (m *model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "s":
 		m.filterOpen = false
 	case "a":
+		scanAntigravity := m.configValue().Display.ScanAntigravity
 		for _, agent := range report.AllAgents {
+			if agent == "antigravity" && !scanAntigravity {
+				continue
+			}
 			m.agents[agent] = true
 		}
 		m.invalidateUsage()
@@ -1509,6 +1536,17 @@ func (m *model) refreshCmd() tea.Cmd {
 	}
 }
 
+func (m *model) autoRefreshCmd() tea.Cmd {
+	client := m.client
+	if client == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		result, err := client.AutoRefresh(true, true)
+		return refreshMsg{result: result, err: err, auto: true}
+	}
+}
+
 func (m *model) patchSettings(update map[string]any, message string) tea.Cmd {
 	if m.client == nil {
 		return nil
@@ -1561,7 +1599,7 @@ func (m *model) toggleWebRemote() tea.Cmd {
 	}
 	return func() tea.Msg {
 		if wasRemote {
-			lock, err := stopDaemonAndAcquire(opts.DataDir)
+			lock, err := remote.StopDaemonAndAcquire(opts.DataDir)
 			if err != nil {
 				return webToggleMsg{client: prevClient, err: err}
 			}
@@ -1573,7 +1611,7 @@ func (m *model) toggleWebRemote() tea.Cmd {
 			return webToggleMsg{client: next, status: status, toast: "Web remote stopped"}
 		}
 		_ = prevClient.Close()
-		local, err := startDetachedServe(opts.DataDir)
+		local, err := remote.StartDetachedServe(opts.DataDir)
 		if err != nil {
 			if lock, lerr := rt.AcquireLock(opts.DataDir); lerr == nil {
 				if fallback, ferr := newInProcess(opts, lock, false, !opts.NoScan); ferr == nil {

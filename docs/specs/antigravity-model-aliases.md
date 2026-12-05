@@ -13,7 +13,7 @@ Every generation reports two identities:
   internal id, sometimes a codename (`gemini-3.8-flash-n` serves Gemini 3.8
   Flash) or a routing variant (`gemini-3.6-flash-tiered`).
 
-`resolve_antigravity_model` takes the first that applies:
+`resolveAntigravityModel` takes the first that applies:
 
 1. the enum's alias, when the alias table names it, unless the alias's label
    names only an unversioned family (see "Unversioned families");
@@ -25,14 +25,16 @@ Every generation reports two identities:
 5. `unknown`.
 
 Both raw identities are stored on each cached usage row (`model_enum`,
-`served_model`) and re-resolved on every read. A session whose id changes is
+`served_model`) and re-resolved on incremental scans for recently dated or
+synced rows (or across the full cache when `--rebuild-all` is set or the
+`(aliases, releases)` fingerprint changes). A session whose id changes is
 re-stamped, so an alias learned later corrects history in the cache and, via
 the incremental ingest, in the ledger.
 
 An alias's id comes from its **label**: `Gemini 3.1 Pro (High)` →
 `gemini-3-1-pro-high`. Every Antigravity id gets spelling normalization only —
 lowercase, no `antigravity-` prefix, `.`/`_`/spaces as single `-`. Variants
-such as `thinking` or `high` stay; `model_id::canonical` folds them (and
+such as `thinking` or `high` stay; `modelid.Canonical` folds them (and
 `-tiered`, `preview`) for display, and pricing applies the same spelling rules
 to catalog keys (`pricing.md`). There are no per-model
 rules.
@@ -43,8 +45,8 @@ Antigravity logs planner and worker steps under names that say which Gemini
 family ran but not which version: labels such as `Orchestrator (Carbon)`,
 `Orchestrator (Argon)` or `Gemini Flash`, and routing slugs. Each such step
 merges into the official model of that family that was current on the step's
-date, instead of a synthetic row of its own (decided 2026-11-25; rejected:
-hardcoding current generation numbers, keeping separate orchestrator rows).
+date, instead of creating a synthetic orchestrator row or hardcoding generation
+numbers.
 
 - **Family from a routing slug**: `gemini-pro-orchestrator` → `carbon`;
   `gemini-pro-orchestrator-g1-pro` → `argon`; `gemini-pro-orchestrator-<x>` →
@@ -68,7 +70,7 @@ hardcoding current generation numbers, keeping separate orchestrator rows).
 
 Merged in this order, later entries winning:
 
-1. static seeds (`STATIC_MODEL_ALIASES`: enum, label, evidence);
+1. static seeds (`staticModelAliases`: enum, label, evidence);
 2. the history file from previous runs;
 3. the live `GetUserStatus` list.
 
@@ -77,7 +79,7 @@ Merged in this order, later entries winning:
 writes the merged table to
 `~/.local/share/tokenpulse/antigravity-cache/model-aliases.json`, keeping
 `firstSeenAt` and updating `lastSeenAt`. On release, fold its new entries into
-`STATIC_MODEL_ALIASES` so fresh installs resolve them offline. Add a seed only
+`staticModelAliases` so fresh installs resolve them offline. Add a seed only
 with evidence: a captured `GetUserStatus`, local generation metadata, another
 project, or a public source.
 

@@ -14,8 +14,8 @@ through a TUI, CLI, and mobile web app.
   Keeper execution while serving the embedded mobile PWA and syncing with the
   TUI over a local Unix socket.
 
-Supported usage sources: Claude Code, Codex, OpenCode, Gemini CLI (historical),
-Pi, GitHub Copilot, and Antigravity.
+Supported usage sources: Claude Code, Codex, OpenCode, Gemini CLI, Pi,
+GitHub Copilot, and Antigravity.
 
 The binary is cgo-free and statically linked. The TUI uses Bubble Tea; the
 phone app is Solid + TypeScript + Vite and is embedded at build time.
@@ -47,44 +47,62 @@ agent session files / APIs
   (thin client)   (HTTP/WS + embedded web/)
 ```
 
-- `internal/usage` writes `usage.db`: normalized messages and daily rollups.
-  A scan replaces the rows it parsed, preserves stored costs, and rebuilds the
-  affected days in one transaction. Parser versions and the one-time Codex
-  repair are documented in `usage-sources.md` and `go-rewrite.md`.
-- `internal/quota` only reads provider credentials. Snapshots and observation
-  history live in `tokenpulse.db`; credentials are never written or refreshed.
-- `internal/pricing` selects one price per model from the merged catalog,
-  stores dated price periods, and computes message costs. Stored costs move
-  only through `tokenpulse reprice` (`pricing.md`).
-- `internal/scan` prices the catalog, parses the enabled sources, ingests the
-  messages and rebuilds the rollups.
-- `internal/report` is the one usage report used by the TUI, the CLI and the
-  phone (`usage-report.md`).
+- `internal/usage` writes `usage.db`: normalized messages, daily model/session
+  rollups (`daily_model_usage`, `daily_session_usage`), per-file incremental
+  cursors (`scanned_files`), and per-source scan health (`source_refresh_state`).
+  A scan replaces the rows it parsed, preserves stored costs for unchanged rows,
+  and rebuilds affected days in one transaction. Parser versions, incremental
+  cursors, and migration rules are documented in
+  [`specs/usage-sources.md`](specs/usage-sources.md) and
+  [`specs/runtime.md`](specs/runtime.md).
+- `internal/quota` reads provider credentials without ever refreshing or writing
+  them. Snapshots, observation history, and daily/monthly compacted summaries
+  live in `tokenpulse.db` ([`specs/quota.md`](specs/quota.md),
+  [`specs/quota-providers.md`](specs/quota-providers.md)).
+- `internal/pricing` selects one price per model from the merged models.dev and
+  LiteLLM catalog, stores dated price periods, and computes message costs
+  ([`specs/pricing.md`](specs/pricing.md)).
+- `internal/scan` syncs pricing, parses enabled sources in parallel, ingests
+  messages, records per-source health, and commits incremental cursors only
+  after ingest succeeds.
+- `internal/report` serves rollup-backed usage reports, day details, and model
+  details with a 64-entry generation-guarded LRU cache shared across the TUI,
+  CLI, and phone app ([`specs/usage-report.md`](specs/usage-report.md)).
 - `internal/runtime` is the single logical writer and scheduler for a data
   directory, guarded by an OS `flock` (`runtime.lock`). It owns scanning,
-  quota refreshes, the 60-second manual cooldown, Keeper scheduling, and an
-  event bus. Both `internal/tui` and `internal/remote` consume it through the
-  same `runtime.Client` / `*runtime.Runtime` boundary.
+  quota refreshes, the 60-second manual cooldown and 5-minute foreground
+  auto-refresh gate, Keeper scheduling, daily history compaction, and an event
+  bus. Both `internal/tui` and `internal/remote` consume it through the same
+  `runtime.Client` / `*runtime.Runtime` boundary.
 - `internal/remote` is a thin transport layer over `internal/runtime` that
-  serves the PWA, JSON API, WebSocket, pairing, settings allowlist, Tailscale
-  resolution, Web Push, and the local Unix-socket `SocketClient` (`remote.md`).
-- `internal/keeper` schedules the optional agent pings and records them in
-  `tokenpulse.db`.
+  serves the embedded PWA, JSON API, WebSocket broadcasts (via non-blocking
+  per-client queues), pairing, validated settings patches, Tailscale resolution
+  with startup retries, Web Push, daily rotating logs (14-day retention),
+  detached `serve` start/stop lifecycle, and the local Unix-socket
+  `SocketClient` ([`specs/remote.md`](specs/remote.md)).
+- `internal/keeper` schedules optional agent pings in isolated process groups,
+  retries failed daily wakeups within the local day, and records executions in
+  `tokenpulse.db` ([`specs/keeper.md`](specs/keeper.md)).
 - `internal/service` installs `serve` as a systemd user unit or launchd agent.
 - `internal/tui` is a thin Bubble Tea frontend over `runtime.Client`
   (`InProcessClient` locally, or `SocketClient` attached to a background
-  `serve`), including a `Web remote` toggle in Settings (`tui-usage.md`).
-- `internal/cli` implements every command and the text/JSON/CSV output
-  (`cli.md`).
+  `serve`), including a `Web remote` toggle in Settings
+  ([`specs/tui-usage.md`](specs/tui-usage.md)).
+- `internal/cli` implements every command and the text/JSON/CSV outputs
+  ([`specs/cli.md`](specs/cli.md)).
 
 ### Startup and refresh
 
 `tokenpulse` reads the ledger first. If `serve` is running, it reuses the
 serve-owned scan and cache; otherwise it scans in the background and shows the
-TUI immediately. `--no-scan` always reads the cached ledger. Read-only commands
-open SQLite with `mode=ro`, so a concurrent scan cannot produce
-`SQLITE_BUSY`. `serve` warms its caches, then refreshes usage and quota on the
-configured interval.
+TUI immediately. `--no-scan` upgrades an older ledger schema once if needed,
+then reads only the cached ledger without starting a scan. Read-only queries
+open SQLite with `mode=ro`, so a concurrent scan cannot produce `SQLITE_BUSY`.
+`serve` opens its local socket and warms its caches first, then refreshes usage
+and quota immediately and on the configured interval. When
+`display.auto_refresh_secs` is 0, the background loop stops after the startup
+refresh and open foreground TUI/Web clients request a refresh every five
+minutes, deduplicated on the server.
 
 ### Data model
 
@@ -112,79 +130,42 @@ tokenpulse/
 │   ├── paths/                    # data-directory resolution
 │   ├── pricing/                  # catalog, price periods and reprice
 │   ├── provider/                 # shared data contracts
-│   ├── quota/                    # read-only fetchers and cache
+│   ├── quota/                    # read-only fetchers, cache, and compaction
 │   ├── remote/                   # serve, auth, API, Tailscale, push, client
-│   ├── report/                   # shared usage report queries
+│   ├── report/                   # shared rollup-backed usage report queries
 │   ├── runtime/                  # single-writer runtime, flock, event bus, Client
 │   ├── scan/                     # refresh orchestration
 │   ├── service/                  # systemd/launchd install
-│   ├── summary/                  # 0.6-compatible JSON/text summary
-│   ├── tui/                      # Bubble Tea dashboard
-│   ├── usage/                    # parsers and SQLite ledger
+│   ├── summary/                  # CLI JSON/text summary builder
+│   ├── tui/                      # Bubble Tea dashboard (tui, attach, canvas, theme, pages)
+│   ├── usage/                    # parsers, file cursors, and SQLite ledger
 │   └── version/                  # the single version constant
 ├── web/                          # Solid + TypeScript + Vite phone app
 ├── npm/                          # launcher and package assembly
-├── testdata/parity/              # synthetic fixtures and 0.6.16 goldens
-└── docs/specs/                   # binding behaviour
+├── testdata/parity/              # synthetic parser and quota fixtures + parity goldens
+└── docs/specs/                   # binding behavior
 ```
 
 ---
 
-## CLI interface
+## Surfaces
 
-```bash
-tokenpulse                                  # TUI on a terminal, text otherwise
-tokenpulse --no-tui                         # plain-text report
-tokenpulse --json                           # JSON summary + quota
-tokenpulse --csv daily|models               # CSV tables
-tokenpulse --raw --date 2026-11-20          # raw model rows
-tokenpulse --since 2026-03-01
-tokenpulse --refresh-days 2026-03-01:2026-03-07
-tokenpulse --refresh-pricing | --rebuild-all | --no-scan | --log | --debug
-tokenpulse init --default
-tokenpulse config show|enable|disable|set|test-notification
-tokenpulse reprice [--apply --yes --expect <fingerprint>] [--json]
-tokenpulse serve [--port N] [--https-port N] [--lan] [--no-tailscale] [--web-dir DIR]
-tokenpulse remote reset-token|url|status
-tokenpulse service install|uninstall|status
-```
-
-See `cli.md`, `config.md`, `pricing.md` and `remote.md` for the full rules.
-
----
-
-## TUI
-
-The dashboard restores the 0.6.16 seven-tab layout over `runtime.Client`:
-`Overview`, `Models`, `Daily`, `Activity`, `Quota`, `Keeper`, `Settings`.
-
-- **Overview / Models / Daily**: share one range (`1`–`6` presets, default
-  `30d`, `[`/`]` shift, `n` today) and the global agent filter (`s`). Overview
-  shows KPIs, a stacked company bar chart (`t`/`c`), and Top Models; Models and
-  Daily are sortable tables (`c`/`t`/`d`) with detail popups (`Enter`), and
-  Daily adds the vs-7-days column (`v`).
-- **Activity**: fixed one-year Monday-start heatmap (`t`/`c`), period overview,
-  and selected-day breakdown (`↑`/`↓`, `n`, `[`/`]`).
-- **Quota**: multi-column provider cards in `display.quota_provider_order` with
-  gauges, pace, reset times, extra usage, and banked resets.
-- **Keeper**: engine toggle (`e`), agent cards (`↑`/`↓`/`Tab`, `1`/`d` 5h,
-  `2`/`w` weekly, `p` manual ping), and live execution stream.
-- **Settings**: `↑`/`↓` moves, `Enter`/`Space` changes the selected row,
-  `J`/`K` reorders quota providers, plus the `Web remote` toggle.
-
-See [`specs/tui-usage.md`](specs/tui-usage.md) and
-[`modules/tui.md`](modules/tui.md) for full details. A running `serve` owns
-scanning and Keeper execution; the standalone TUI runs the runtime in-process.
-The phone and TUI share the same report queries and service status.
-
----
-
-## Phone app
-
-`serve` embeds `web/dist` (or serves `--web-dir`). Pairing uses a fragment
-token exchanged for a hashed session cookie. The API and WebSocket are
-described in `remote.md`; the app shell, pages and design tokens are specified
-there too. Web Push carries `{title, body}` for quota-recovery alerts.
+- **CLI** — interactive TUI on a terminal, plain-text/JSON/CSV/raw reports,
+  `init`, `config`, `reprice`, `serve`, `remote start|stop|status|url|reset-token`,
+  and `service install|uninstall|status`. Full command reference in
+  [`USAGE.md`](USAGE.md) and [`specs/cli.md`](specs/cli.md).
+- **Desktop TUI** — seven tabs (`Overview`, `Models`, `Daily`, `Activity`,
+  `Quota`, `Keeper`, `Settings`) rendered over `runtime.Client` via a
+  fixed-coordinate cell buffer (`canvas.go`), `attach.go`, `theme.go`, and
+  per-page renderers. Attaches to a running `serve` over `serve.sock` or hosts
+  an in-process runtime locally. See
+  [`USAGE.md#terminal-dashboard-tui`](USAGE.md#terminal-dashboard-tui) and
+  [`specs/tui-usage.md`](specs/tui-usage.md).
+- **Phone app** — Solid + TypeScript + Vite PWA under `web/`, embedded into the
+  binary via `go:embed` (or served from disk via `serve --web-dir`). Pairing
+  exchanges a fragment token for a hashed session cookie; live updates flow over
+  WebSocket and quota-recovery alerts over Web Push. See
+  [`specs/remote.md`](specs/remote.md).
 
 ---
 

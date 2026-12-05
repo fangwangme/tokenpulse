@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, on, onMount, Show } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { loadKeeper, patchSettings, pingKeeper } from "../api";
 import { createScrollNavHandler, showToast, state, type KeeperAgent, type KeeperPayload } from "../store";
 import { AGENT_NAMES } from "../shared/defaults";
@@ -27,6 +27,11 @@ export function KeeperPage() {
   const [busy, setBusy] = createSignal("");
   const [wakeups, setWakeups] = createSignal<Record<string, string>>({});
   const [expanded, setExpanded] = createSignal<Record<string, boolean>>({});
+  let reloadTimer: number | undefined;
+
+  onCleanup(() => {
+    if (reloadTimer !== undefined) window.clearTimeout(reloadTimer);
+  });
 
   const load = async () => {
     setError("");
@@ -67,7 +72,8 @@ export function KeeperPage() {
     try {
       await pingKeeper(agent, group);
       showToast(t("quota.refreshing"));
-      window.setTimeout(() => void load(), 700);
+      if (reloadTimer !== undefined) window.clearTimeout(reloadTimer);
+      reloadTimer = window.setTimeout(() => void load(), 700);
     } catch (err: any) {
       showToast(err?.message || t("usage.loadFailed"));
     } finally {
@@ -194,7 +200,7 @@ export function KeeperPage() {
                 when={(keeper()!.executions || []).length > 0}
                 fallback={<div class="li"><div class="tx">{t("keeper.none")}</div></div>}
               >
-                <For each={[...keeper()!.executions].reverse()}>
+                <For each={keeper()!.executions}>
                   {(execution, idx) => {
                     const rowKey = () => `${execution.time}-${execution.agent}-${idx()}`;
                     const isOpen = () => Boolean(expanded()[rowKey()]);

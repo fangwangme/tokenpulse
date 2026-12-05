@@ -90,7 +90,11 @@ func (p *OpenCodeParser) Parse(since *time.Time) ([]provider.UnifiedMessage, err
 				continue
 			}
 			seen[row.id] = true
-			messages = append(messages, row.message())
+			message := row.message()
+			if message.Tokens.IsEmpty() {
+				continue
+			}
+			messages = append(messages, message)
 		}
 	}
 	if since != nil {
@@ -125,7 +129,7 @@ func (r openCodeRow) message() provider.UnifiedMessage {
 	case r.dataTimeCreated != nil:
 		timestamp = epochMillis(*r.dataTimeCreated)
 	default:
-		timestamp = time.Now().UnixMilli()
+		timestamp = 0
 	}
 	modelID := r.modelID
 	if modelID == "" {
@@ -185,6 +189,16 @@ func loadOpenCodeRows(path string, sinceMs *int64) ([]openCodeRow, error) {
 			return nil, err
 		}
 		rows = append(rows, v1...)
+	}
+	fallback := int64(0)
+	if info, statErr := os.Stat(path); statErr == nil {
+		fallback = info.ModTime().UnixMilli()
+	}
+	for i := range rows {
+		if rows[i].timeCreated == nil && rows[i].dataTimeCreated == nil {
+			value := fallback
+			rows[i].timeCreated = &value
+		}
 	}
 	return rows, nil
 }
@@ -343,7 +357,7 @@ func scanOpenCodeRow(rows *sql.Rows, hasSeq bool) (openCodeRow, error) {
 		dest = append(dest, &seq)
 	}
 	if err := rows.Scan(dest...); err != nil {
-		return row, nil
+		return row, err
 	}
 	if timeCreated.Valid {
 		v := int64(timeCreated.Float64)
@@ -356,8 +370,8 @@ func scanOpenCodeRow(rows *sql.Rows, hasSeq bool) (openCodeRow, error) {
 	row.modelID = modelID.String
 	row.providerID = providerID.String
 	row.tokens = provider.TokenBreakdown{
-		Input: max64(input.Int64, 0), Output: max64(output.Int64, 0), Reasoning: max64(reasoning.Int64, 0),
-		CacheRead: max64(cacheRead.Int64, 0), CacheWrite: max64(cacheWrite.Int64, 0),
+		Input: max(input.Int64, 0), Output: max(output.Int64, 0), Reasoning: max(reasoning.Int64, 0),
+		CacheRead: max(cacheRead.Int64, 0), CacheWrite: max(cacheWrite.Int64, 0),
 	}
 	row.seq = seq.Int64
 	return row, nil

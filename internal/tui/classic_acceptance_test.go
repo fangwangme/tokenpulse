@@ -59,6 +59,10 @@ func (c *recordingClient) KeeperRecords(int) ([]keeper.ExecutionRecord, error) {
 func (c *recordingClient) Refresh(bool, bool) (rt.RefreshResult, error) {
 	return rt.RefreshResult{Accepted: true}, nil
 }
+
+func (c *recordingClient) AutoRefresh(bool, bool) (rt.RefreshResult, error) {
+	return rt.RefreshResult{Accepted: true}, nil
+}
 func (c *recordingClient) PatchSettings(map[string]any) (config.Config, error) {
 	return c.cfg, errors.New("not supported in this test")
 }
@@ -116,12 +120,24 @@ func insertLedgerRow(t *testing.T, db *sql.DB, index int, row ledgerRow) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := usage.RebuildDaily(tx, day, time.Now().UnixMilli()); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type harness struct {
-	t      *testing.T
-	m      tea.Model
-	client *recordingClient
+	t       *testing.T
+	m       tea.Model
+	client  *recordingClient
+	pending []<-chan tea.Msg
 }
 
 func startTUI(t *testing.T, service *report.Service) *harness {
@@ -144,11 +160,13 @@ func (h *harness) send(msg tea.Msg) {
 	h.m = next
 	budget := 200
 	h.drain(cmd, &budget)
+	h.waitReady()
 }
 
 func (h *harness) run(cmd tea.Cmd) {
 	budget := 200
 	h.drain(cmd, &budget)
+	h.waitReady()
 }
 
 var cmdType = reflect.TypeOf((tea.Cmd)(nil))
@@ -160,12 +178,15 @@ func (h *harness) drain(cmd tea.Cmd, budget *int) {
 	*budget--
 	done := make(chan tea.Msg, 1)
 	go func() { done <- cmd() }()
-	var msg tea.Msg
 	select {
-	case msg = <-done:
-	case <-time.After(300 * time.Millisecond):
-		return
+	case msg := <-done:
+		h.deliver(msg, budget)
+	case <-time.After(100 * time.Millisecond):
+		h.pending = append(h.pending, done)
 	}
+}
+
+func (h *harness) deliver(msg tea.Msg, budget *int) {
 	if msg == nil {
 		return
 	}
@@ -180,6 +201,46 @@ func (h *harness) drain(cmd tea.Cmd, budget *int) {
 	next, follow := h.m.Update(msg)
 	h.m = next
 	h.drain(follow, budget)
+}
+
+func (h *harness) waitReady() {
+	h.t.Helper()
+	h.waitFor(func() bool {
+		m, ok := h.m.(*model)
+		if !ok {
+			return true
+		}
+		return !m.reportLoading && !m.priorLoading && !m.activityLoading &&
+			!m.activityDetailLoad && !m.quotaLoading && !m.keeperLoading
+	})
+}
+
+func (h *harness) waitFor(condition func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if condition() {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			h.t.Fatalf("TUI did not become ready; pending commands: %d", len(h.pending))
+		}
+		delivered := false
+		for i := 0; i < len(h.pending); {
+			select {
+			case msg := <-h.pending[i]:
+				h.pending = append(h.pending[:i], h.pending[i+1:]...)
+				budget := 200
+				h.deliver(msg, &budget)
+				delivered = true
+			default:
+				i++
+			}
+		}
+		if !delivered {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 func (h *harness) key(keys ...string) {

@@ -254,3 +254,13 @@ func mondayOf(day time.Time) time.Time {
 	offset := (int(day.Weekday()) + 6) % 7
 	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -offset)
 }
+
+func dayCountInclusive(from, to time.Time) int {
+	return civilDaysBetween(from, to) + 1
+}
+
+func civilDaysBetween(from, to time.Time) int {
+	start := time.Date(from.Year(), from.Month(), from.Day(), 12, 0, 0, 0, time.UTC)
+	end := time.Date(to.Year(), to.Month(), to.Day(), 12, 0, 0, 0, time.UTC)
+	return int(end.Sub(start).Hours() / 24)
+}

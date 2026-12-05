@@ -160,6 +160,10 @@ func (m *model) drawSettings(c *canvas, area rect) {
 			lines = append(lines, fmt.Sprintf("%s %s = %s", marker, settingName(row.key), row.value))
 		}
 	}
+	cfg := m.configValue()
+	if cfg.Keeper.Enabled && cfg.Display.AutoRefreshSecs == 0 {
+		lines = append(lines, "", "Keeper weekly idle detection relies on quota refreshes; auto-refresh is off.")
+	}
 	lines = append(lines, "", "space / enter cycle / toggle selected setting", "J / K move a provider down / up")
 	offset := clampInt(selectedLine-inner.h+1, 0, max(len(lines)-inner.h, 0))
 	for index := 0; index < inner.h && offset+index < len(lines); index++ {
@@ -247,14 +251,16 @@ func (m *model) changeSetting() tea.Cmd {
 		m.themeOverride = -1
 		return m.patchSettings(map[string]any{"display.theme": string(cfg.Display.Theme.Next())}, "Theme")
 	case "scan_antigravity":
-		return m.patchSettings(map[string]any{"display.scan_antigravity": !cfg.Display.ScanAntigravity}, "Scan Antigravity")
+		next := !cfg.Display.ScanAntigravity
+		m.agents["antigravity"] = next
+		return m.patchSettings(map[string]any{"display.scan_antigravity": next}, "Scan Antigravity")
 	case "refresh_quota":
 		return m.patchSettings(map[string]any{"display.refresh_quota": !cfg.Display.RefreshQuota}, "Refresh quota")
 	case "notification_level":
 		return m.patchSettings(map[string]any{"display.notification_level": string(cfg.Display.NotificationLevel.Next())}, "Notification level")
 	case "notification_sound":
 		next := nextNotificationSound(cfg.Display.NotificationSound)
-		notification.PlayAlertSound(next)
+		notification.PlayAlertSoundQuiet(next)
 		return m.patchSettings(map[string]any{"display.notification_sound": next}, "Notification sound")
 	case "keeper_engine":
 		return m.patchSettings(map[string]any{"keeper.enabled": !cfg.Keeper.Enabled}, "Keeper engine")
@@ -272,9 +278,6 @@ func (m *model) changeSetting() tea.Cmd {
 
 func (m *model) nextRefreshInterval() uint32 {
 	options := []uint32{0, 60, 120, 300, 600, 900}
-	if m.client != nil && m.client.IsRemote() {
-		options = []uint32{60, 120, 300, 600, 900}
-	}
 	current := m.configValue().Display.AutoRefreshSecs
 	for index, value := range options {
 		if value == current {

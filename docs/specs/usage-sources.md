@@ -9,9 +9,21 @@ replaces them with a fresh parse.
 - A source with nothing stored is scanned in full.
 - Otherwise a scan starts one day before the previous scan's start, recorded in
   `source_refresh_state`. With no recorded start it starts two days before the
-  newest stored message.
+  newest stored message. An explicit `--since` earlier than that anchor is
+  honored as requested and never clamped forward.
+- Append-only JSONL sources (Claude, Codex, Copilot, Gemini JSONL, Pi) track
+  per-file cursors `(path, mtime_ns, size, byte_offset, parser_version)` so
+  unchanged files skip in O(1) stat while changed, truncated, replaced, or
+  upgraded-parser files are re-parsed in full. Cursors are committed only after
+  ledger ingestion succeeds, so a transient database failure is retried on the
+  next scan.
 - A narrow run (`--since`, `--refresh-days`, `--rebuild-all`, or a stale parser)
-  does not advance that anchor.
+  does not advance `source_refresh_state`.
+- Each scan records per-source health (`lastAttemptAt`, `lastSuccessAt`,
+  `error`). Parser errors are never silently swallowed: when all requested
+  sources fail, the scan returns an error and does not advance `scanned_at`.
+  When a subset fails, successful sources commit and failed sources surface
+  their errors.
 - Files are discovered by extension and filtered by arrival date, the later of
   modification and inode change time, so a restored file with an old mtime is
   still read.
@@ -45,8 +57,7 @@ Paths: `~/.codex/sessions`, `~/.codex/archived_sessions`,
 `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions` (`~/.codex` when
 unset), `**/*.jsonl`, `**/*.jsonl.zst` and `**/*.zst`. Compressed files are
 decoded with a pure-Go zstd decoder; no external `zstd` and no cgo. The parser
-version stays `codex-v4`: compressed support and the upgrade repair do not
-change the row shape for files the Rust release already read.
+version is `codex-v4`.
 
 `session_meta` gives the session id, `model_provider` (default `openai`) and
 model; a forked or sub-agent session (`forked_from_id`, `parent_thread_id`, or
@@ -60,11 +71,11 @@ is kept, with the unaccounted remainder in input so the ledger total is
 correct. The key is session, timestamp, model, input, output, cache read and
 reasoning.
 
-On the first 0.7.0 run against an existing ledger, every readable Codex
-session is reparsed once and its rows are replaced. Rows of sessions whose
-source file no longer exists are left untouched; `--rebuild-all` uses the same
-session-level rule for Codex. Later refreshes are incremental and include
-compressed files whose arrival time is in the window.
+A one-time upgrade repair (`codex-zstd-repair-v1` in `app_state`) reparses
+every readable Codex session once and replaces its rows while leaving rows of
+deleted source files untouched; `--rebuild-all` uses the same session-level
+rule for Codex. Later refreshes are incremental and include compressed files
+whose arrival time is in the window.
 
 ## Gemini (`gemini-v3`)
 
@@ -88,8 +99,9 @@ updates them. `message`/`assistant` entries with role `assistant`, usage and a
 non-zero total count. Usage accepts `input`/`output` or `input_tokens`/
 `output_tokens`, plus `cacheRead`/`cacheWrite`. The message's own model and
 provider win, then the session's, then model-based detection. The key is
-`responseId`, else the entry id, else session, timestamp and model. A numeric
-timestamp is milliseconds; an RFC3339 string is parsed.
+`responseId`, else the entry id, else `session:lineNumber:model`. A numeric
+timestamp is milliseconds; an RFC3339 string is parsed; a missing timestamp
+falls back to the file's modification time so rows stay stable across re-scans.
 
 ## Copilot (`copilot-v3`)
 
@@ -127,7 +139,7 @@ A forked session drops rows up to its fork boundary (`through` = that message's
 seq, `before` = the highest seq below it); an unresolvable boundary keeps all
 rows. 2.x compaction rows without a model use the session's model.
 
-## Antigravity (`antigravity-v7`)
+## Antigravity (`antigravity-v9`)
 
 Cache: `antigravity-cache/cache.db` in the data directory, with `sessions`
 (`session_id`, `client`, metadata, `synced_at`) and `session_usage`
@@ -135,8 +147,9 @@ Cache: `antigravity-cache/cache.db` in the data directory, with `sessions`
 `parser_version`, `model_enum`, `served_model`).
 
 Local conversations: SQLite databases of at least 20 characters under
-`~/.gemini/antigravity-cli/conversations` (CLI) and
-`~/.gemini/antigravity/conversations` (Desktop). Each `gen_metadata.data` blob
+`~/.gemini/antigravity/conversations` (Desktop),
+`~/.gemini/antigravity-ide/conversations` (IDE), and
+`~/.gemini/antigravity-cli/conversations` (CLI). Each `gen_metadata.data` blob
 is decoded as protobuf: outer field 4 request UUID, field 1 payload; payload
 field 4 usage (`.2` input, `.3` total output, `.5` cache read, `.9` thinking,
 `.10` response output, `.11` response id), field 19 served name, field 20
@@ -154,8 +167,13 @@ A transaction writes each session's rows as
 `{client}:{session_id}:{raw_message_key}` with
 `raw_message_key = response_id` or `timestamp:model:step`. Reading the cache
 dedups by `(session_id, message_key)`: widest total first, then runtime priority
-Desktop, IDE, CLI. Usage rows are re-resolved on every read from
-`model_enum`/`served_model` (see `antigravity-model-aliases.md`), and a changed
-row re-stamps its session so the ingest carries the correction into the ledger.
+Desktop, IDE, CLI. Incremental runs scope model re-resolution from
+`model_enum`/`served_model` (see `antigravity-model-aliases.md`) to recently
+dated or synced rows, and run a full-table pass when `--rebuild-all` is set or
+the `(aliases, releases)` fingerprint changes; a changed row re-stamps its
+session so the ingest carries the correction into the ledger.
 The cache is read incrementally from the window plus every session synced within
-it.
+it. The ledger keeps each runtime's original source and client. Reports map
+`antigravity-cli`, `antigravity-desktop` and `antigravity-ide` to `antigravity`
+and keep one row per `message_key`, preferring a canonical `antigravity` row
+over a legacy runtime row with the same key.

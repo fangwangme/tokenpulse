@@ -2,6 +2,7 @@ package remote
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -63,6 +64,33 @@ func TestPairMethodAndPerIPLimit(t *testing.T) {
 	r.RemoteAddr = "10.0.0.2:1234"
 	if got := perform(server, r); got.Code != http.StatusUnauthorized {
 		t.Fatalf("other IP = %d", got.Code)
+	}
+}
+
+func TestPairUsesLastForwardedFor(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "https://tokenpulse.test/api/pair", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7, 203.0.113.9")
+	if got := pairClientKey(r); got != "203.0.113.9" {
+		t.Fatalf("pairClientKey = %q, want the proxy-appended peer", got)
+	}
+}
+
+func TestPairRateLimitIgnoresSpoofedForwardedForPrefix(t *testing.T) {
+	server := testServer(t)
+	for i := 0; i < 10; i++ {
+		r := httptest.NewRequest(http.MethodPost, "https://tokenpulse.test/api/pair", nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d, 203.0.113.9", i+1))
+		if !server.pairAllowed(r) {
+			t.Fatalf("attempt %d was limited before the tenth", i+1)
+		}
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://tokenpulse.test/api/pair", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.9")
+	if server.pairAllowed(r) {
+		t.Fatal("rotating the spoofed prefix bypassed the pair rate limit")
 	}
 }
 
@@ -146,6 +174,44 @@ func waitForWebSocketClient(t *testing.T, server *Server) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("websocket was not registered")
+}
+
+func TestStateStoreDetectsSameSizeEditWithSameMtime(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStateStore(dir)
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := "0"
+	if strings.HasPrefix(state.Token, "0") {
+		replacement = "1"
+	}
+	edited := strings.Replace(string(content), state.Token, replacement+state.Token[1:], 1)
+	if len(edited) != len(content) {
+		t.Fatal("edited state must have the same size")
+	}
+	info, err := os.Stat(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.Path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(store.Path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Token != replacement+state.Token[1:] {
+		t.Fatalf("token = %q, want the edited token", loaded.Token)
+	}
 }
 
 func TestStateStoreRejectsCorruptFileAndCapsSessions(t *testing.T) {

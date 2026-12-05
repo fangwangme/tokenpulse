@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7] - 2026-12-05
+
+### Added
+- **Unified auto-refresh**: `display.auto_refresh_secs = 0` now disables `serve` background polling, while an open foreground TUI and a visible phone app request one refresh every five minutes, deduplicated on the server.
+- **Quota history compaction**: aged quota observations, credits and fetch failures roll up into daily summaries and aged Keeper runs into monthly summaries, with daemon logs rotating daily and kept for 14 days.
+- **Incremental scanning**: append-only JSONL sources skip unchanged files and surface per-source scan health in `/api/state`.
+- **Manual remote lifecycle**: `tokenpulse remote start|stop` starts or stops a detached `serve` without systemctl or launchctl; `start` is idempotent, `stop` follows the reported management mode, and `status` shows that mode.
+
+### Changed
+- **Antigravity provenance**: legacy `antigravity-cli`, `antigravity-desktop`, and `antigravity-ide` rows stay in the ledger; reports map them to `antigravity` and prefer a canonical row by `message_key`, so duplicate variants count once.
+- **Faster reports**: period, day, company and model aggregations read the daily rollup, cached reports are checked before SQLite and returned defensively, and the report cache holds 64 entries.
+- **Keeper safety**: commands run in their own process group and are killed as a group on timeout, model-resolution failures are recorded, failed daily wakeups retry at 15/30/60 minutes up to three times within the same local day, and `keeper_state.json` writes atomically.
+- **Settings**: phone and CLI settings share one validated patch path, `config set`, `enable` and `disable` patch a running `serve` instead of writing the file behind it, and `serve` keeps its last good configuration when `config.toml` fails to parse, reporting `configError`.
+- **Keeper**: weekly failure state is deleted on success, so `keeper_state.json` no longer restores a healthy target as failed with the shorter cooldown.
+- **TUI Selected Day**: the activity panel prints the full `Sessions` label instead of `Sess`.
+- **CLI**: `--csv daily` emits one row per date and source, `--raw` refreshes the ledger unless `--no-scan`, `--csv` conflicts with `--json`, and `--date` requires `--raw`.
+
+### Fixed
+- **Pricing**: published zero cache rates stay zero, a one-time upgrade backfills cache-rate set flags on old periods and recomputes every affected model's history, catalog flag changes open a new period instead of repricing history, `o1`/`o3`/`o4` resolve to official OpenAI prices, catalog refreshes no longer block readers, failed model recomputations survive a later sync, and a coalesced forced load returns the in-flight fetch error when no catalog is available.
+- **Cached reports**: `--no-scan`, the attached TUI and `serve` upgrade the ledger schema before opening a read-only handle, so an old ledger without `daily_session_usage` no longer fails with a missing-table SQL error.
+- **Parsers**: OpenCode scan errors and missing timestamps no longer produce synthetic rows, Codex keeps total-only compacted steps, Pi missing timestamps stay stable, Gemini ignores empty session ids and zero-token rows, and Copilot keys no longer collide.
+- **Incremental scanning**: parser cursors are committed only after the ledger ingestion succeeds, so a transient database failure is retried on the next scan instead of treating the files as unchanged; a zero refresh start no longer falls back to 1969.
+- **Report cache**: a report computed during a concurrent `Clear` can no longer repopulate stale data, metadata is generation-guarded, and the read handle is synchronized with shutdown.
+- **Keeper**: the TUI and Web show executions newest-first, daily failure retries stop at local midnight and after three backoff attempts instead of stamping the next day as already triggered, a running `serve` keeps using its last good Keeper configuration when the file is temporarily broken, placeholders inside double-quoted commands are escaped safely, and a timeout returns even when a grandchild keeps the output pipes open.
+- **Refresh controls**: the attached TUI offers the `0` interval again; an attached TUI with an old daemon cache refreshes on the first status instead of waiting five minutes; manual refreshes keep the 60-second cooldown; foreground automatic refreshes use the 5-minute window on both Usage and Quota pages, including an empty Quota snapshot, gate from the request start so the cadence is not doubled, and do not reset their timer on a throttled response; automatic refreshes no longer show throttle toast or status banners.
+- **Empty details**: an empty day or model detail sheet serializes `agents` and `perDay` as lists, so the phone opens it without a `TypeError`.
+- **Antigravity comparisons**: today's same-time comparison applies the same canonical-source and `message_key` dedup as the daily rollup, so legacy and canonical rows count once.
+- **Remote safety**: quota and usage reads no longer race on cached slices, `/api/quota` strips accounts per `account_display`, `/api/keeper` returns newest-first with a bounded limit, pairing rate limits use the proxy-appended forwarded identity instead of a spoofable first entry, and WebSocket broadcasts no longer block on a stalled phone.
+- **Frontend build**: the tracked `web/dist/index.html` stays the documented placeholder, so a plain `go build` no longer embeds hashes for missing JavaScript and CSS assets; gzip compression is skipped for Range and 206 responses so partial assets stay valid.
+- **State caches**: `config.toml` and `remote.json` are re-read when their content hash changes, so a same-size edit within one mtime tick is not missed.
+- **Notifications**: the TUI and headless daemon no longer write BEL or OSC 9 to stdout, and Linux terminal notifications ring once.
+
 ## [0.8.6] - 2026-12-04
 
 ### Fixed

@@ -8,7 +8,7 @@ import "strings"
 // suffixes.
 func Canonical(modelID string) string {
 	withoutPreview := make([]string, 0, 8)
-	for _, seg := range strings.Split(PricingKey(modelID), "-") {
+	for _, seg := range strings.Split(normalize(modelID), "-") {
 		if seg != "preview" {
 			withoutPreview = append(withoutPreview, seg)
 		}
@@ -16,9 +16,9 @@ func Canonical(modelID string) string {
 	return stripVariantSuffixes(strings.Join(withoutPreview, "-"))
 }
 
-// PricingKey is the catalog key: the same spelling rules as Canonical, but
-// `-preview` is kept because catalogs price it separately.
-func PricingKey(modelID string) string {
+var spellingReplacer = strings.NewReplacer(".", "-", "_", "-", " ", "-")
+
+func normalize(modelID string) string {
 	normalized := strings.ToLower(strings.TrimSpace(modelID))
 	if stripped, ok := stripDateSuffix(normalized); ok {
 		normalized = stripped
@@ -26,7 +26,7 @@ func PricingKey(modelID string) string {
 	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
 		normalized = normalized[idx+1:]
 	}
-	normalized = strings.NewReplacer(".", "-", "_", "-", " ", "-").Replace(normalized)
+	normalized = spellingReplacer.Replace(normalized)
 	normalized = CollapseRepeatedHyphens(normalized)
 	for _, prefix := range []string{"antigravity-", "anti-gravity-"} {
 		if strings.HasPrefix(normalized, prefix) {
@@ -133,16 +133,12 @@ func DetectProviderFromModel(model string) string {
 		strings.HasPrefix(normalized, "o3"),
 		strings.HasPrefix(normalized, "o4"):
 		return "openai"
-	case strings.HasPrefix(normalized, "antigravity-claude"),
-		strings.HasPrefix(normalized, "anti-gravity-claude"),
-		strings.HasPrefix(normalized, "claude"),
+	case strings.HasPrefix(normalized, "claude"),
 		strings.HasPrefix(normalized, "sonnet"),
 		strings.HasPrefix(normalized, "opus"),
 		strings.HasPrefix(normalized, "haiku"):
 		return "anthropic"
-	case strings.HasPrefix(normalized, "antigravity-gemini"),
-		strings.HasPrefix(normalized, "anti-gravity-gemini"),
-		strings.HasPrefix(normalized, "gemini"):
+	case strings.HasPrefix(normalized, "gemini"):
 		return "google"
 	default:
 		return "other"

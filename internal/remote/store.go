@@ -33,6 +33,10 @@ type Session struct {
 type StateStore struct {
 	Path string
 	mu   sync.Mutex
+
+	sum      [sha256.Size]byte
+	cached   State
+	hasCache bool
 }
 
 func NewStateStore(dataDir string) *StateStore {
@@ -62,6 +66,10 @@ func (s *StateStore) Load() (State, error) {
 func (s *StateStore) loadLocked() (State, error) {
 	content, err := os.ReadFile(s.Path)
 	if err == nil {
+		sum := sha256.Sum256(content)
+		if s.hasCache && s.sum == sum {
+			return cloneState(s.cached), nil
+		}
 		var state State
 		if err := json.Unmarshal(content, &state); err != nil {
 			return State{}, fmt.Errorf("remote state is corrupt: %w", err)
@@ -69,6 +77,9 @@ func (s *StateStore) loadLocked() (State, error) {
 		if state.Token == "" {
 			return State{}, errors.New("remote state has no token")
 		}
+		s.sum = sum
+		s.cached = cloneState(state)
+		s.hasCache = true
 		return state, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -118,11 +129,20 @@ func (s *StateStore) saveLocked(state State) error {
 	if err := os.Rename(name, s.Path); err != nil {
 		return err
 	}
+	s.sum = sha256.Sum256(data)
+	s.cached = cloneState(state)
+	s.hasCache = true
 	if directoryFile, err := os.Open(directory); err == nil {
 		_ = directoryFile.Sync()
 		_ = directoryFile.Close()
 	}
 	return nil
+}
+
+func cloneState(state State) State {
+	out := state
+	out.Sessions = append([]Session(nil), state.Sessions...)
+	return out
 }
 
 // Token returns the remote token.

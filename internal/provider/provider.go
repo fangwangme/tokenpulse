@@ -168,8 +168,27 @@ func (s QuotaSnapshot) MarshalCacheJSON() ([]byte, error) {
 
 // UnmarshalCacheJSON reads either the Rust shape or the API shape.
 func (s *QuotaSnapshot) UnmarshalCacheJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	_, snakeFetched := fields["fetched_at"]
+	_, snakeExtra := fields["extra_usage"]
+	_, snakeResetCredits := fields["rate_limit_reset_credits"]
+	cacheShape := snakeFetched || snakeExtra || snakeResetCredits
+	if !cacheShape {
+		var windows []map[string]json.RawMessage
+		if json.Unmarshal(fields["windows"], &windows) == nil {
+			for _, window := range windows {
+				if _, ok := window["used_percent"]; ok {
+					cacheShape = true
+					break
+				}
+			}
+		}
+	}
 	var raw cacheSnapshot
-	if err := json.Unmarshal(data, &raw); err == nil && raw.Provider != "" {
+	if cacheShape && json.Unmarshal(data, &raw) == nil && raw.Provider != "" {
 		*s = QuotaSnapshot{Provider: raw.Provider, Windows: []RateWindow{}, FetchedAt: raw.FetchedAt}
 		if raw.Plan != nil {
 			s.Plan = *raw.Plan

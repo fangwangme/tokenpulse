@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/fangwangme/tokenpulse/internal/report"
 	rt "github.com/fangwangme/tokenpulse/internal/runtime"
 	"github.com/fangwangme/tokenpulse/internal/scan"
+	"github.com/fangwangme/tokenpulse/internal/usage"
 )
 
 // Protects tui-usage.md "Quota": out-of-range provider percentages cannot
@@ -179,6 +181,63 @@ func TestInProcessAttachExposesLocalSocketForSecondClient(t *testing.T) {
 	}
 }
 
+func TestNoScanInProcessMigratesOldSchema(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TOKENPULSE_ENV", "test")
+	t.Setenv("TOKENPULSE_DATA_DIR", dir)
+	t.Setenv("TOKENPULSE_CONFIG_PATH", filepath.Join(dir, "config.toml"))
+
+	seed := filepath.Join(dir, "seed.db")
+	store := usage.NewStore(seed)
+	if _, err := store.IngestMessages([]provider.UnifiedMessage{
+		provider.NewMessage("claude", "claude-sonnet-4-5", "anthropic", "s1", "k1",
+			time.Now().UnixMilli(), provider.TokenBreakdown{Input: 100, Output: 50}),
+	}, func(string, string, string, provider.TokenBreakdown) (float64, bool) {
+		return 0.1, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("DROP TABLE daily_session_usage"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	content, err := os.ReadFile(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "usage.db"), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	manager, _ := config.New()
+	cfg, _ := manager.Load()
+	scanner, _ := scan.New(dir)
+	lock, err := rt.AcquireLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := newInProcess(Options{DataDir: dir, Scanner: scanner, Config: cfg, ConfigManager: manager, NoScan: true}, lock, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	result, err := client.Usage(report.Params{Preset: "today", Agents: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Days) != 1 {
+		t.Fatalf("today days = %+v, want one day", result.Days)
+	}
+}
+
 func TestWebToggleResubscribesAndFetchesConfig(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TOKENPULSE_ENV", "test")
@@ -257,8 +316,8 @@ func TestKeeperUsesNewestRecord(t *testing.T) {
 	cfg := config.Default()
 	now := time.Now()
 	records := []keeper.ExecutionRecord{
-		{Agent: "codex", Model: "older", Timestamp: now.Add(-2 * time.Hour), Success: true, DurationMs: 100},
 		{Agent: "codex", Model: "newer", Timestamp: now.Add(-time.Hour), Success: true, DurationMs: 200},
+		{Agent: "codex", Model: "older", Timestamp: now.Add(-2 * time.Hour), Success: true, DurationMs: 100},
 	}
 	m := &model{opts: Options{Config: cfg}, cfg: cfg, themeOverride: -1, width: 180, height: 60}
 	next, _ := m.Update(keeperLogMsg{records: records})

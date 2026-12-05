@@ -37,7 +37,9 @@ type SessionPreservingParser interface {
 }
 
 // ClaudeParser reads Claude Code transcripts.
-type ClaudeParser struct{}
+type ClaudeParser struct {
+	cursorBuffer
+}
 
 const claudeParserVersion = "claude-v4"
 
@@ -79,13 +81,21 @@ type claudeUsage struct {
 }
 
 func (p *ClaudeParser) Parse(since *time.Time) ([]provider.UnifiedMessage, error) {
+	p.resetCursors()
 	var all []provider.UnifiedMessage
 	positions := map[string]int{}
 	for _, root := range p.SessionPaths() {
 		files := DiscoverFiles(root, []string{"jsonl"}, since)
+		var cursors []FileCursor
+		if since != nil {
+			files, cursors = FilterChangedFiles(p.store, claudeParserVersion, files)
+		} else {
+			cursors = FileCursorsFor(files, claudeParserVersion)
+		}
 		for _, msg := range ParseFilesParallel(files, p.parseFile) {
 			upsertClaudeMessage(&all, positions, msg)
 		}
+		p.stageCursors(cursors)
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Timestamp < all[j].Timestamp })
 	return all, nil
@@ -136,10 +146,10 @@ func (p *ClaudeParser) parseFile(path string) []provider.UnifiedMessage {
 				strconv.FormatInt(deref(usage.InputTokens), 10) + ":" + strconv.FormatInt(deref(usage.OutputTokens), 10) + ":" + strconv.FormatInt(deref(usage.CacheReadInputTokens), 10)
 		}
 		tokens := provider.TokenBreakdown{
-			Input:      max64(deref(usage.InputTokens), 0),
-			Output:     max64(deref(usage.OutputTokens), 0),
-			CacheRead:  max64(deref(usage.CacheReadInputTokens), 0),
-			CacheWrite: max64(deref(usage.CacheCreationInputTokens), 0),
+			Input:      max(deref(usage.InputTokens), 0),
+			Output:     max(deref(usage.OutputTokens), 0),
+			CacheRead:  max(deref(usage.CacheReadInputTokens), 0),
+			CacheWrite: max(deref(usage.CacheCreationInputTokens), 0),
 		}
 		if tokens.IsEmpty() {
 			continue
@@ -262,7 +272,7 @@ func deref(v *int64) int64 {
 	return *v
 }
 
-func max64(a, b int64) int64 {
+func max(a, b int64) int64 {
 	if a > b {
 		return a
 	}

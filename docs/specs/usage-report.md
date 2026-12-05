@@ -9,9 +9,7 @@ call the same report functions.
 ## Dimensions
 
 Usage is looked at by **date** and by **model**. The agent is a filter, never a
-dimension: there is no per-agent table. An earlier design had separate
-overview, daily and activity views; all three were date trends and were
-replaced by this one model.
+dimension: there is no per-agent table.
 
 ## Presets and ranges
 
@@ -46,7 +44,8 @@ Each report carries the totals of a comparison range next to its own, or none:
 - `year` and `all` — no comparison.
 - A single day that is today — the same weekday one week earlier, counting only
   messages whose local time of day is at or before the current minute
-  (`untilMinutes`, minutes after local midnight).
+  (`untilMinutes`, minutes after local midnight), after the same canonical-source
+  and `message_key` dedup as the daily rollup.
 - Any other single day — the same weekday one week earlier, the whole day.
 - A period of N days — the N days just before it.
 - No comparison when the comparison range starts before the first day with
@@ -80,7 +79,9 @@ cost). Selecting a day with usage opens its day detail.
   inside `tokens` only.
 - **Cache hit** = cache read ÷ total tokens × 100, rounded to two decimals; 0
   when the total is 0.
-- **Messages** counts ledger messages after the ledger's own de-duplication.
+- **Messages** counts ledger messages after the ledger's own de-duplication: one
+  row per canonical source and `message_key`; a canonical `antigravity` row
+  wins over a legacy runtime variant with the same key.
 - **Sessions** counts distinct `(canonical source, session id)` pairs inside the
   range. A range total is never the sum of daily session counts: one session
   spanning two days is one session in the range.
@@ -113,6 +114,7 @@ cost). Selecting a day with usage opens its day detail.
 | `comparison` | `{ from, to, untilMinutes?, totals }` or null |
 | `days` | one `UsageDaySummary` per date with usage, newest first |
 | `models` | one `UsageModelSummary` per canonical model, by tokens descending |
+| `layout` | heatmap layout for the range (`strip`, `week-rows`, or `week-columns`) |
 
 `UsageTotals` = `{ cost, tokens, input, output, cacheRead, cacheWrite, messages,
 sessions }`. A day summary adds `date` and optional `companies` — per-company
@@ -142,8 +144,9 @@ meaning.
 `model(model, from, to, agents)` answers `{ model, company, totals, lastUsed,
 agents: [{ agent, ...UsageTotals }], perDay: [{ date, tokens, cost }] }`.
 `perDay` has one entry for every date of the range, zero-filled where the model
-has no usage. In a period the surfaces draw `perDay` as small bars scaled by the
-page's metric.
+has no usage. To prevent unbounded memory allocation on invalid ranges, date
+spans exceeding 5 years (1826 days inclusive) are rejected with an error. In a
+period the surfaces draw `perDay` as small bars scaled by the page's metric.
 
 ## JSON
 
@@ -152,8 +155,16 @@ epoch; `untilMinutes` is omitted when absent. Agent names are TokenPulse's
 (`claude`, `codex`, `copilot`, `gemini`, `opencode`, `pi`, `antigravity`)
 inside the program; the HTTP API maps them for the phone app (`remote.md`).
 
-## Caching
+## Caching & Read Path
 
-A long-running process may cache reports keyed by `scannedAt` and every request
-parameter (for `today`, also the current minute), holding at most 64 entries.
-Every completed scan, reprice or rebuild clears the cache.
+- Period, day, company, and model aggregations read rollup-first from
+  `daily_model_usage` (with exact distinct session counts via covering index or
+  daily session rollup), avoiding full scans of `usage_messages` when
+  `untilMinutes` is absent.
+- A long-running process caches reports in an LRU cache holding at most 64
+  entries, keyed by `scannedAt` and every request parameter (for `today`, also
+  the current minute). The cache lookup checks memory-cached `scannedAt` and
+  `firstDay` before opening SQLite, and returns cloned slices so callers (such
+  as HTTP `agy` mapping) never mutate or race on cached entries. Every
+  completed scan, reprice or rebuild clears the cache and invalidates the
+  in-memory `firstDay` / `scannedAt` values.

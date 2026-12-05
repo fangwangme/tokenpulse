@@ -12,7 +12,8 @@ with the percentage rounded; several are `<n> quota windows restored`.
 
 Sound is `chime` (the embedded `quota-restored.wav`), `none`, or the base name
 of a file under `/System/Library/Sounds`. On macOS it is played with `afplay`
-(the configured system sound, else the built-in chime); elsewhere the terminal
-bell is written to stdout. The terminal notification writes BEL and
-`ESC ] 9 ; TokenPulse: <text> ESC \`. The system banner runs `osascript
-display notification` with no sound of its own.
+(the configured system sound, else the built-in chime). Outside macOS, BEL and
+OSC 9 (`ESC ] 9 ; TokenPulse: <text> ESC \`) are never written directly to
+`os.Stdout` while the Bubble Tea TUI or headless `serve` daemon is running (and
+on Linux `terminal`/`system` levels do not emit duplicate BEL bytes). The system
+banner runs `osascript display notification` on macOS with no sound of its own.

@@ -18,7 +18,7 @@ func phoneSettings() map[string]SettingSpec {
 	specs := map[string]SettingSpec{
 		"display.quota_display_mode":          {Allowed: []any{"used", "remaining"}},
 		"display.quota_provider_order":        {Allowed: []any{"claude", "codex", "opencode", "antigravity"}},
-		"display.auto_refresh_secs":           {Allowed: []any{60, 120, 300, 600, 900}},
+		"display.auto_refresh_secs":           {Allowed: []any{0, 60, 120, 300, 600, 900}},
 		"display.account_display":             {Allowed: []any{"none", "plan", "full"}},
 		"display.refresh_quota":               {Allowed: []any{true, false}},
 		"display.scan_antigravity":            {Allowed: []any{true, false}},
@@ -200,75 +200,4 @@ func allowed(spec SettingSpec, value any) bool {
 		}
 	}
 	return false
-}
-
-func applyOne(cfg *config.Config, key string, value any) error {
-	boolValue, _ := value.(bool)
-	stringValue, _ := value.(string)
-	switch {
-	case key == "display.quota_display_mode":
-		cfg.Display.QuotaDisplayMode = config.QuotaDisplayMode(stringValue)
-	case key == "display.quota_provider_order":
-		items := value.([]any)
-		order := make([]string, 0, len(items))
-		for _, item := range items {
-			order = append(order, item.(string))
-		}
-		cfg.Display.QuotaProviderOrder = order
-		cfg.Display.QuotaProviderOrder = cfg.QuotaProviderOrder(quota.ProviderIDs)
-	case key == "display.auto_refresh_secs":
-		number := int(value.(float64))
-		cfg.Display.AutoRefreshSecs = uint32(number)
-	case key == "display.account_display":
-		cfg.Display.AccountDisplay = config.AccountDisplay(stringValue)
-	case key == "display.refresh_quota":
-		cfg.Display.RefreshQuota = boolValue
-	case key == "display.scan_antigravity":
-		cfg.Display.ScanAntigravity = boolValue
-	case key == "display.show_empty_providers":
-		cfg.Display.ShowEmptyProviders = boolValue
-	case key == "display.notification_level":
-		cfg.Display.NotificationLevel = config.NotificationLevel(stringValue)
-	case key == "display.notification_sound":
-		cfg.Display.NotificationSound = stringValue
-	case key == "keeper.enabled":
-		cfg.Keeper.Enabled = boolValue
-	case key == "keeper.agents.agy.weekly_all_groups":
-		cfg.Keeper.SetAntigravityAllGroups(boolValue)
-	case strings.HasPrefix(key, "providers."):
-		id := strings.TrimSuffix(strings.TrimPrefix(key, "providers."), ".enabled")
-		if id == "agy" {
-			id = "antigravity"
-		}
-		provider := cfg.Providers[id]
-		provider.Enabled = boolValue
-		cfg.Providers[id] = provider
-	case strings.HasPrefix(key, "keeper.agents."):
-		parts := strings.Split(key, ".")
-		if len(parts) != 4 {
-			return fmt.Errorf("invalid setting %q", key)
-		}
-		agentName, field := parts[2], parts[3]
-		if agentName == "agy" {
-			agentName = "antigravity"
-		}
-		agent, ok := cfg.Keeper.Agents[agentName]
-		if !ok {
-			agent = config.DefaultKeeperAgents()[agentName]
-		}
-		switch field {
-		case "session_keeper_enabled":
-			agent.SessionKeeperEnabled = boolValue
-		case "weekly_keeper_enabled":
-			agent.WeeklyKeeperEnabled = boolValue
-		case "daily_wakeup_time":
-			agent.DailyWakeupTime = stringValue
-		default:
-			return fmt.Errorf("invalid setting %q", key)
-		}
-		cfg.Keeper.Agents[agentName] = agent
-	default:
-		return fmt.Errorf("unknown setting %q", key)
-	}
-	return nil
 }

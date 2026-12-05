@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +21,7 @@ import (
 )
 
 const ManualRefreshInterval = 60 * time.Second
+const AutoRefreshInterval = 5 * time.Minute
 
 type QuotaError struct {
 	Message string    `json:"message"`
@@ -76,19 +76,22 @@ type Runtime struct {
 	Logger          *log.Logger
 	OnQuotaRecovery func(title, body string)
 
-	mu               sync.Mutex
-	snapshots        map[string]provider.QuotaSnapshot
-	quotaErrors      map[string]QuotaError
-	exhausted        map[string]bool
-	lastScannedAt    int64
-	lastFetchedAt    time.Time
-	lastUsageRefresh time.Time
-	lastQuotaRefresh time.Time
-	lastManualUsage  time.Time
-	lastManualQuota  time.Time
-	running          bool
-	webURL           string
-	webError         string
+	mu                   sync.Mutex
+	snapshots            map[string]provider.QuotaSnapshot
+	quotaErrors          map[string]QuotaError
+	exhausted            map[string]bool
+	lastScannedAt        int64
+	lastFetchedAt        time.Time
+	lastUsageRefresh     time.Time
+	lastQuotaRefresh     time.Time
+	lastManualUsage      time.Time
+	lastManualQuota      time.Time
+	lastAutoUsageRequest time.Time
+	lastAutoQuotaRequest time.Time
+	lastGoodConfig       config.Config
+	running              bool
+	webURL               string
+	webError             string
 
 	firstScan  chan struct{}
 	firstOnce  sync.Once
@@ -100,6 +103,7 @@ type Runtime struct {
 	wake       chan struct{}
 	refreshMu  sync.Mutex
 	settingsMu sync.Mutex
+	configMu   sync.Mutex
 	bgWG       sync.WaitGroup
 	execWG     sync.WaitGroup
 }
@@ -127,23 +131,35 @@ func New(dataDir string, manager *config.Manager, scanner *scan.Scanner, managed
 		scanner.Logger = logger
 	}
 	return &Runtime{
-		DataDir:     dataDir,
-		Config:      manager,
-		Scanner:     scanner,
-		Report:      scanner.Report,
-		Pricing:     scanner.Pricing,
-		Cache:       quota.NewCache(dataDir),
-		Keeper:      keeper.NewEngine(cfg.Keeper, manager.KeeperStatePath()),
-		Events:      NewBus(),
-		ManagedBy:   managedBy,
-		Logger:      logger,
-		snapshots:   map[string]provider.QuotaSnapshot{},
-		quotaErrors: map[string]QuotaError{},
-		exhausted:   map[string]bool{},
-		firstScan:   make(chan struct{}),
-		stop:        make(chan struct{}),
-		wake:        make(chan struct{}, 1),
+		DataDir:        dataDir,
+		lastGoodConfig: cfg,
+		Config:         manager,
+		Scanner:        scanner,
+		Report:         scanner.Report,
+		Pricing:        scanner.Pricing,
+		Cache:          quota.NewCache(dataDir),
+		Keeper:         keeper.NewEngine(cfg.Keeper, manager.KeeperStatePath()),
+		Events:         NewBus(),
+		ManagedBy:      managedBy,
+		Logger:         logger,
+		snapshots:      map[string]provider.QuotaSnapshot{},
+		quotaErrors:    map[string]QuotaError{},
+		exhausted:      map[string]bool{},
+		firstScan:      make(chan struct{}),
+		stop:           make(chan struct{}),
+		wake:           make(chan struct{}, 1),
 	}, nil
+}
+
+func (r *Runtime) ConfigSnapshot() (config.Config, string) {
+	cfg, err := r.Config.Load()
+	r.configMu.Lock()
+	defer r.configMu.Unlock()
+	if err != nil {
+		return r.lastGoodConfig, err.Error()
+	}
+	r.lastGoodConfig = cfg
+	return cfg, ""
 }
 
 // SetWebState records the active web pairing URL or listener error.
@@ -180,6 +196,11 @@ func (r *Runtime) WarmCache() {
 		quota.Normalize(&snapshot)
 		r.mu.Lock()
 		r.snapshots[id] = snapshot
+		for _, window := range snapshot.Windows {
+			if window.UsedPercent >= 100 {
+				r.exhausted[id+":"+window.ID] = true
+			}
+		}
 		if snapshot.FetchedAt.After(r.lastFetchedAt) {
 			r.lastFetchedAt = snapshot.FetchedAt
 		}
@@ -230,6 +251,9 @@ func (r *Runtime) Stop() {
 	r.stopMu.Unlock()
 	r.bgWG.Wait()
 	r.execWG.Wait()
+	if r.Report != nil {
+		_ = r.Report.Close()
+	}
 }
 
 // WaitFirstScan blocks until either a persisted scan exists, the first refresh
@@ -279,7 +303,7 @@ func (r *Runtime) UsageModel(model, from, to string, agents []string) (report.Mo
 }
 
 func (r *Runtime) Quota() QuotaView {
-	cfg, _ := r.Config.Load()
+	cfg, _ := r.ConfigSnapshot()
 	order := cfg.QuotaProviderOrder(quota.ProviderIDs)
 	enabled := map[string]bool{}
 	for _, id := range cfg.EnabledQuotaProviders(order) {
@@ -334,42 +358,62 @@ func (r *Runtime) KeeperRecords(limit int) []keeper.ExecutionRecord {
 // RequestRefresh runs a synchronous refresh subject to the 60-second per-target
 // manual cooldown.
 func (r *Runtime) RequestRefresh(usage, quotaWanted bool) RefreshResult {
+	return r.requestRefresh(usage, quotaWanted, ManualRefreshInterval)
+}
+
+func (r *Runtime) RequestAutoRefresh(usage, quotaWanted bool) RefreshResult {
+	return r.requestRefresh(usage, quotaWanted, AutoRefreshInterval)
+}
+
+func (r *Runtime) requestRefresh(usage, quotaWanted bool, interval time.Duration) RefreshResult {
 	if !r.beginTask() {
 		st := r.Status()
 		return RefreshResult{ScannedAt: st.ScannedAt, FetchedAt: st.FetchedAt}
 	}
 	defer r.execWG.Done()
+	cfg, _ := r.ConfigSnapshot()
+	quotaWanted = quotaWanted && cfg.Display.RefreshQuota
 	now := time.Now()
+	auto := interval == AutoRefreshInterval
 	r.mu.Lock()
-	lastUsage := r.lastManualUsage
-	if r.lastUsageRefresh.After(lastUsage) {
-		lastUsage = r.lastUsageRefresh
+	var lastUsage, lastQuota time.Time
+	if auto {
+		lastUsage = r.lastAutoUsageRequest
+		lastQuota = r.lastAutoQuotaRequest
+	} else {
+		lastUsage = r.lastManualUsage
+		if r.lastUsageRefresh.After(lastUsage) {
+			lastUsage = r.lastUsageRefresh
+		}
+		lastQuota = r.lastManualQuota
+		if r.lastQuotaRefresh.After(lastQuota) {
+			lastQuota = r.lastQuotaRefresh
+		}
 	}
-	lastQuota := r.lastManualQuota
-	if r.lastQuotaRefresh.After(lastQuota) {
-		lastQuota = r.lastQuotaRefresh
-	}
-	allowUsage, allowQuota, retryAfter := RefreshGate(now, lastUsage, lastQuota, usage, quotaWanted)
-	if allowUsage {
-		r.lastManualUsage = now
-	}
-	if allowQuota {
-		r.lastManualQuota = now
-	}
+	allowUsage, allowQuota, retryAfter := refreshGate(now, lastUsage, lastQuota, usage, quotaWanted, interval)
 	scannedAt := r.lastScannedAt
 	fetchedAt := r.lastFetchedAt
 	r.mu.Unlock()
 
 	accepted := allowUsage || allowQuota
 	if accepted {
-		r.refresh(refreshFlags{usage: allowUsage, quota: allowQuota}, now)
+		performed := r.refresh(refreshFlags{usage: allowUsage, quota: allowQuota}, now)
 		done := time.Now()
 		r.mu.Lock()
-		if allowUsage {
-			r.lastManualUsage = done
-		}
-		if allowQuota {
-			r.lastManualQuota = done
+		if auto {
+			if performed.usage {
+				r.lastAutoUsageRequest = now
+			}
+			if performed.quota {
+				r.lastAutoQuotaRequest = now
+			}
+		} else {
+			if performed.usage {
+				r.lastManualUsage = done
+			}
+			if performed.quota {
+				r.lastManualQuota = done
+			}
 		}
 		scannedAt = r.lastScannedAt
 		fetchedAt = r.lastFetchedAt
@@ -386,14 +430,18 @@ func (r *Runtime) RequestRefresh(usage, quotaWanted bool) RefreshResult {
 
 // RefreshGate allows one manual refresh per target per minute.
 func RefreshGate(now, lastUsage, lastQuota time.Time, usage, quotaWanted bool) (bool, bool, int) {
-	allowUsage := usage && (lastUsage.IsZero() || now.Sub(lastUsage) >= ManualRefreshInterval)
-	allowQuota := quotaWanted && (lastQuota.IsZero() || now.Sub(lastQuota) >= ManualRefreshInterval)
+	return refreshGate(now, lastUsage, lastQuota, usage, quotaWanted, ManualRefreshInterval)
+}
+
+func refreshGate(now, lastUsage, lastQuota time.Time, usage, quotaWanted bool, interval time.Duration) (bool, bool, int) {
+	allowUsage := usage && (lastUsage.IsZero() || now.Sub(lastUsage) >= interval)
+	allowQuota := quotaWanted && (lastQuota.IsZero() || now.Sub(lastQuota) >= interval)
 	retry := 0
 	if usage && !allowUsage {
-		retry = max(retry, secondsUntil(lastUsage.Add(ManualRefreshInterval), now))
+		retry = max(retry, secondsUntil(lastUsage.Add(interval), now))
 	}
 	if quotaWanted && !allowQuota {
-		retry = max(retry, secondsUntil(lastQuota.Add(ManualRefreshInterval), now))
+		retry = max(retry, secondsUntil(lastQuota.Add(interval), now))
 	}
 	return allowUsage, allowQuota, retry
 }
@@ -432,6 +480,9 @@ func (r *Runtime) UpdateSettings(mutate func(*config.Config) error, refreshInter
 	if err := r.Config.Save(&cfg); err != nil {
 		return config.Config{}, err
 	}
+	r.configMu.Lock()
+	r.lastGoodConfig = cfg
+	r.configMu.Unlock()
 	r.NotifySettingsUpdated(cfg, refreshIntervalChanged)
 	return cfg, nil
 }
@@ -543,22 +594,14 @@ func resetTimer(timer *time.Timer, d time.Duration) {
 }
 
 func (r *Runtime) refreshInterval() time.Duration {
-	cfg, err := r.Config.Load()
-	if err == nil {
-		if cfg.Display.AutoRefreshSecs == 0 && r.ManagedBy == "standalone" {
-			return 0
-		}
-		if cfg.Display.AutoRefreshSecs > 0 {
-			return time.Duration(cfg.Display.AutoRefreshSecs) * time.Second
-		}
-	}
-	return 900 * time.Second
+	cfg, _ := r.ConfigSnapshot()
+	return time.Duration(cfg.Display.AutoRefreshSecs) * time.Second
 }
 
 func (r *Runtime) keeperLoop() {
 	for {
 		interval := 60 * time.Second
-		if cfg, err := r.Config.Load(); err == nil && cfg.Keeper.CheckIntervalSecs > 0 {
+		if cfg, _ := r.ConfigSnapshot(); cfg.Keeper.CheckIntervalSecs > 0 {
 			interval = time.Duration(cfg.Keeper.CheckIntervalSecs) * time.Second
 		}
 		if interval < 10*time.Second {
@@ -576,8 +619,8 @@ func (r *Runtime) keeperLoop() {
 }
 
 func (r *Runtime) runKeeperChecks() {
-	cfg, err := r.Config.Load()
-	if err != nil || !cfg.Keeper.Enabled {
+	cfg, _ := r.ConfigSnapshot()
+	if !cfg.Keeper.Enabled {
 		return
 	}
 	r.Keeper.UpdateConfig(cfg.Keeper)
@@ -591,7 +634,7 @@ func (r *Runtime) runKeeperChecks() {
 	}
 }
 
-func (r *Runtime) refresh(flags refreshFlags, requested time.Time) {
+func (r *Runtime) refresh(flags refreshFlags, requested time.Time) refreshFlags {
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
 	r.mu.Lock()
@@ -605,6 +648,7 @@ func (r *Runtime) refresh(flags refreshFlags, requested time.Time) {
 	if flags.usage || flags.quota {
 		r.doRefresh(flags)
 	}
+	return flags
 }
 
 func (r *Runtime) doRefresh(flags refreshFlags) {
@@ -620,10 +664,7 @@ func (r *Runtime) doRefresh(flags refreshFlags) {
 		defer r.firstOnce.Do(func() { close(r.firstScan) })
 	}
 
-	cfg, err := r.Config.Load()
-	if err != nil {
-		cfg = config.Default()
-	}
+	cfg, _ := r.ConfigSnapshot()
 	r.Keeper.UpdateConfig(cfg.Keeper)
 	refreshStart := time.Now()
 	if r.Logger != nil {
@@ -682,10 +723,10 @@ func (r *Runtime) doRefresh(flags refreshFlags) {
 		}()
 	}
 	wg.Wait()
-	if flags.usage {
-		debug.FreeOSMemory()
-	}
 	r.runKeeperChecks()
+	if err := r.Cache.Compact(time.Now()); err != nil && r.Logger != nil {
+		r.Logger.Printf("history compaction failed: %v", err)
+	}
 	if r.Logger != nil {
 		r.Logger.Printf("refresh complete (%s)", time.Since(refreshStart).Round(time.Millisecond))
 	}
@@ -714,6 +755,8 @@ func (r *Runtime) ApplyQuotaResults(results []quota.FetchResult) {
 	r.mu.Lock()
 	var recoveries []notification.Recovery
 	var absent []string
+	succeeded := false
+	var fetchedAt time.Time
 	for _, result := range results {
 		if result.Absent {
 			delete(r.snapshots, result.Provider)
@@ -724,7 +767,19 @@ func (r *Runtime) ApplyQuotaResults(results []quota.FetchResult) {
 				}
 			}
 			absent = append(absent, result.Provider)
+			succeeded = true
 			continue
+		}
+		if result.Err != nil {
+			if _, ok := r.snapshots[result.Provider]; !ok && result.Snapshot != nil {
+				r.snapshots[result.Provider] = *result.Snapshot
+			}
+			r.quotaErrors[result.Provider] = QuotaError{Message: result.Err.Error(), At: result.FetchedAt}
+			continue
+		}
+		succeeded = true
+		if result.FetchedAt.After(fetchedAt) {
+			fetchedAt = result.FetchedAt
 		}
 		if result.Snapshot != nil {
 			r.snapshots[result.Provider] = *result.Snapshot
@@ -737,19 +792,21 @@ func (r *Runtime) ApplyQuotaResults(results []quota.FetchResult) {
 					delete(r.exhausted, key)
 					recoveries = append(recoveries, notification.Recovery{
 						Provider: result.Provider, WindowLabel: window.Label,
-						RemainingPercent: maxFloat(100-window.UsedPercent, 0),
+						RemainingPercent: max(100-window.UsedPercent, 0),
 					})
 				}
 			}
 		}
-		if result.Err != nil {
-			r.quotaErrors[result.Provider] = QuotaError{Message: result.Err.Error(), At: result.FetchedAt}
+	}
+	if succeeded {
+		if fetchedAt.IsZero() {
+			fetchedAt = time.Now().UTC()
+		}
+		if fetchedAt.After(r.lastFetchedAt) {
+			r.lastFetchedAt = fetchedAt
 		}
 	}
-	if len(results) > 0 {
-		r.lastFetchedAt = time.Now().UTC()
-	}
-	fetchedAt := r.lastFetchedAt
+	fetchedAt = r.lastFetchedAt
 	r.mu.Unlock()
 
 	for _, id := range absent {
@@ -765,9 +822,9 @@ func (r *Runtime) ApplyQuotaResults(results []quota.FetchResult) {
 		})
 	}
 	if len(recoveries) > 0 {
-		cfg, _ := r.Config.Load()
+		cfg, _ := r.ConfigSnapshot()
 		if cfg.Display.NotificationLevel != config.NotificationOff {
-			notification.NotifyQuotaRestored(cfg.Display.NotificationLevel, cfg.Display.NotificationSound, recoveries)
+			notification.NotifyQuotaRestoredQuiet(cfg.Display.NotificationLevel, cfg.Display.NotificationSound, recoveries)
 			if r.OnQuotaRecovery != nil {
 				r.OnQuotaRecovery("TokenPulse", notification.Summarize(recoveries))
 			}
@@ -793,11 +850,4 @@ func fetchedAtMs(value time.Time) int64 {
 		return 0
 	}
 	return value.UnixMilli()
-}
-
-func maxFloat(a, b float64) float64 {
-	if a > b {
-		return a
-	}
-	return b
 }

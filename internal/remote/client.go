@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ func NewLocalClient(dataDir string) *LocalClient {
 			return dialer.DialContext(ctx, "unix", socket)
 		},
 	}
-	return &LocalClient{Socket: socket, client: &http.Client{Transport: transport, Timeout: 120 * time.Second}}
+	return &LocalClient{Socket: socket, client: &http.Client{Transport: transport, Timeout: 150 * time.Second}}
 }
 
 // WaitForSocket polls until a running serve answers on its Unix socket or
@@ -278,7 +279,11 @@ func (s *SocketClient) KeeperRecords(limit int) ([]keeper.ExecutionRecord, error
 			Reply   string    `json:"reply"`
 		} `json:"executions"`
 	}
-	if err := s.Local.Get("/api/keeper", &payload); err != nil {
+	path := "/api/keeper"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	if err := s.Local.Get(path, &payload); err != nil {
 		return nil, err
 	}
 	records := make([]keeper.ExecutionRecord, 0, len(payload.Executions))
@@ -286,6 +291,7 @@ func (s *SocketClient) KeeperRecords(limit int) ([]keeper.ExecutionRecord, error
 		records = append(records, keeper.ExecutionRecord{
 			Timestamp:     ex.Time,
 			Agent:         internalAgentName(ex.Agent),
+			Trigger:       keeper.TriggerType(ex.Trigger),
 			Model:         ex.Model,
 			Success:       ex.Status == "success",
 			OutputSnippet: ex.Reply,
@@ -298,8 +304,16 @@ func (s *SocketClient) KeeperRecords(limit int) ([]keeper.ExecutionRecord, error
 }
 
 func (s *SocketClient) Refresh(usage, quota bool) (rt.RefreshResult, error) {
+	return s.refresh(usage, quota, false)
+}
+
+func (s *SocketClient) AutoRefresh(usage, quota bool) (rt.RefreshResult, error) {
+	return s.refresh(usage, quota, true)
+}
+
+func (s *SocketClient) refresh(usage, quota, auto bool) (rt.RefreshResult, error) {
 	var res rt.RefreshResult
-	err := s.Local.Post("/api/refresh", map[string]bool{"usage": usage, "quota": quota}, &res)
+	err := s.Local.Post("/api/refresh", map[string]bool{"usage": usage, "quota": quota, "auto": auto}, &res)
 	return res, err
 }
 

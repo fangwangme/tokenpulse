@@ -89,7 +89,7 @@ func TestDisplayEpoch(t *testing.T) {
 
 func TestSubcommandHelp(t *testing.T) {
 	for name, run := range map[string]func([]string) error{
-		"usage":   func(args []string) error { return runUsage(args, true) },
+		"usage":   func(args []string) error { return runUsage(args) },
 		"config":  runConfig,
 		"init":    runInit,
 		"remote":  runRemote,
@@ -113,7 +113,7 @@ func TestCLIWriteRefusedWhenRuntimeLockHeld(t *testing.T) {
 	}
 	defer lock.Release()
 
-	if err := runUsage([]string{"--no-tui", "--rebuild-all"}, true); err == nil || !strings.Contains(err.Error(), "another TokenPulse instance") {
+	if err := runUsage([]string{"--no-tui", "--rebuild-all"}); err == nil || !strings.Contains(err.Error(), "another TokenPulse instance") {
 		t.Fatalf("rebuild-all while locked = %v, want lock refusal", err)
 	}
 	if err := runReprice([]string{}); err == nil || !strings.Contains(err.Error(), "another TokenPulse instance") {
