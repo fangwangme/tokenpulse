@@ -893,18 +893,12 @@ func (s *Server) handleKeeperGet(w http.ResponseWriter, r *http.Request) {
 	for _, id := range keeper.Agents {
 		agent := cfg.Keeper.Agents[id]
 		snapshot := findSnapshot(snapshots, id)
-		running := s.Runtime.Keeper.InFlight(id)
-		for _, group := range keeper.WeeklyGroups(snapshot) {
-			if s.Runtime.Keeper.InFlight(id + ":" + group) {
-				running = true
-			}
-		}
 		view := agentView{
 			SessionKeeperEnabled: agent.SessionKeeperEnabled,
 			WeeklyKeeperEnabled:  agent.WeeklyKeeperEnabled,
 			DailyWakeupTime:      agent.DailyWakeupTime,
 			WeeklyAllGroups:      agent.WeeklyAllGroups,
-			Running:              running,
+			Running:              s.Runtime.Keeper.InFlightAgent(id),
 		}
 		for _, target := range keeper.WeeklyTargets(id, snapshot, agent.WeeklyAllGroups) {
 			last, ok := s.Runtime.Keeper.WeeklyTriggered(target.Key)

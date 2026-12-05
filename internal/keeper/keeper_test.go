@@ -44,3 +44,21 @@ func TestEngineConcurrentStateAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestInFlightAgentIncludesQuotaGroups(t *testing.T) {
+	engine := NewEngine(config.Default().Keeper, filepath.Join(t.TempDir(), "keeper_state.json"))
+	request, err := engine.Manual("antigravity", "Gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !engine.InFlightAgent("antigravity") {
+		t.Fatal("group ping was not reported as running")
+	}
+	if engine.InFlightAgent("claude") {
+		t.Fatal("unrelated agent was reported as running")
+	}
+	engine.Finish(request, ExecutionRecord{Success: true})
+	if engine.InFlightAgent("antigravity") {
+		t.Fatal("finished group ping was still reported as running")
+	}
+}

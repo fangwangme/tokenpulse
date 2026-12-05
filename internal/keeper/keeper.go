@@ -726,6 +726,22 @@ func (e *Engine) InFlight(key string) bool {
 	return e.pings[key]
 }
 
+// InFlightAgent reports whether the agent or one of its quota groups is running.
+func (e *Engine) InFlightAgent(agent string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pings[agent] {
+		return true
+	}
+	prefix := agent + ":"
+	for key := range e.pings {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) inFlightLocked(key string) bool { return e.pings[key] }
 
 func (e *Engine) markLocked(key string, value bool) {
