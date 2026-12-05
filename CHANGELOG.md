@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.8] - 2026-12-05
+
+### Fixed
+- **Quota windows**: a shorter window that still has quota left is muted when a longer window in the same family group is exhausted, on the phone and desktop web app and in the TUI, in dark and light themes.
+
 ## [0.8.7] - 2026-12-05
 
 ### Added
