@@ -294,10 +294,7 @@ func (m *model) drawQuotaGaugeLine(c *canvas, area rect, window provider.RateWin
 		label := truncate(tag, max(area.w-22, 3)) + ": "
 		barWidth := area.w - len([]rune(label)) - len([]rune(figure)) - len([]rune(resetText)) - 1
 		if barWidth < 1 {
-			c.set(area.x, area.y, truncate(label, area.w), boldStyle(theme.fg))
-			x := area.x + len([]rune(label))
-			c.set(x, area.y, figure, fgStyle(color))
-			c.set(x+len([]rune(figure)), area.y, resetText, fgStyle(statusColor))
+			c.set(area.x, area.y, truncate(label+figure+resetText, area.w), fgStyle(color))
 			return
 		}
 		c.set(area.x, area.y, label, boldStyle(theme.fg))

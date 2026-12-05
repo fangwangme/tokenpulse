@@ -53,19 +53,18 @@ export interface QuotaBlockedWindowInput {
 }
 
 export function quotaBlocked(windows: QuotaBlockedWindowInput[]): boolean[] {
-  return windows.map((window) => {
-    const periodMs = window.periodMs;
-    if (window.usedPercent >= 100 || periodMs === null) return false;
-    return windows.some((other) => {
-      const otherPeriodMs = other.periodMs;
-      return (
-        (other.family ?? "") === (window.family ?? "") &&
-        other.usedPercent >= 100 &&
-        otherPeriodMs !== null &&
-        otherPeriodMs > periodMs
-      );
-    });
-  });
+  return windows.map(
+    (w) =>
+      w.usedPercent < 100 &&
+      w.periodMs !== null &&
+      windows.some(
+        (o) =>
+          (o.family ?? "") === (w.family ?? "") &&
+          o.usedPercent >= 100 &&
+          o.periodMs !== null &&
+          o.periodMs > w.periodMs!
+      )
+  );
 }
 
 export function quotaDot(

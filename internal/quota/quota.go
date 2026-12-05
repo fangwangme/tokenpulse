@@ -85,9 +85,6 @@ func ComputePace(window provider.RateWindow, now time.Time) *Pace {
 	return &Pace{Kind: "behind", ExpectedPercent: expected, Deficit: deficit}
 }
 
-// Blocked is quota.md's blocked-window rule: a window that still has quota is
-// blocked when an exhausted window in the same family group has a strictly
-// longer known period. Unknown periods neither block nor are blocked.
 func Blocked(windows []provider.RateWindow) []bool {
 	blocked := make([]bool, len(windows))
 	for index, window := range windows {

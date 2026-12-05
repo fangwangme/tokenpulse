@@ -361,9 +361,8 @@ export function QuotaPage() {
                         <For each={p.snapshot?.windows ?? []}>
                           {(w, i) => {
                             const u = () => w.usedPercent;
-                            const lvl = () => quotaLevel(u());
                             const pResult = () => quotaPace(w, now());
-                            const isBlocked = () => blocked[i()] === true;
+                            const isBlocked = () => blocked[i()];
 
                             const displayWindowLabel = (label: string) => {
                               const lower = label.trim().toLowerCase();
