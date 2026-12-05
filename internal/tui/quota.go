@@ -143,6 +143,7 @@ func (m *model) drawQuotaCard(c *canvas, area rect, snapshot provider.QuotaSnaps
 		return
 	}
 	tags := windowTags(windows)
+	blocked := quota.Blocked(windows)
 
 	fixed := 0
 	hasCredits := snapshot.Credits != nil || snapshot.ExtraUsage != nil
@@ -175,14 +176,14 @@ func (m *model) drawQuotaCard(c *canvas, area rect, snapshot provider.QuotaSnaps
 			if window.ResetsAt != nil {
 				reset = formatResetDuration(time.Until(*window.ResetsAt))
 			}
-			m.drawQuotaGaugeLine(c, rect{x: inner.x, y: y, w: inner.w, h: 1}, window, tag, displayMode, true, reset)
+			m.drawQuotaGaugeLine(c, rect{x: inner.x, y: y, w: inner.w, h: 1}, window, tag, displayMode, blocked[index], true, reset)
 			y++
 			continue
 		}
-		m.drawQuotaGaugeLine(c, rect{x: inner.x, y: y, w: inner.w, h: 1}, window, tag, displayMode, false, "")
+		m.drawQuotaGaugeLine(c, rect{x: inner.x, y: y, w: inner.w, h: 1}, window, tag, displayMode, blocked[index], false, "")
 		y++
 		if y < inner.bottom() {
-			m.drawQuotaDetailLine(c, rect{x: inner.x, y: y, w: inner.w, h: 1}, window, tag, displayMode)
+			m.drawQuotaDetailLine(c, rect{x: inner.x, y: y, w: inner.w, h: 1}, window, tag, displayMode, blocked[index])
 			y++
 		}
 		if index+1 < len(windows) && y < inner.bottom()-fixed {
@@ -219,26 +220,38 @@ func (m *model) drawCompactQuotaRow(c *canvas, area rect, snapshot provider.Quot
 	}
 	cfg := m.configValue()
 	tags := windowTags(windows)
+	blocked := quota.Blocked(windows)
 	if area.h >= 2 {
 		reset := ""
 		if windows[0].ResetsAt != nil {
 			reset = formatResetDuration(time.Until(*windows[0].ResetsAt))
 		}
-		m.drawQuotaGaugeLine(c, rect{x: area.x, y: area.y + 1, w: area.w, h: 1}, windows[0], tags[0], cfg.Display.QuotaDisplayMode, true, reset)
+		m.drawQuotaGaugeLine(c, rect{x: area.x, y: area.y + 1, w: area.w, h: 1}, windows[0], tags[0], cfg.Display.QuotaDisplayMode, blocked[0], true, reset)
 		return
 	}
-	var parts []string
 	for i, w := range windows {
 		shown := w.UsedPercent
 		if cfg.Display.QuotaDisplayMode == config.QuotaRemaining {
 			shown = clampFloat(100-shown, 0, 100)
 		}
-		parts = append(parts, fmt.Sprintf("%s %.0f%%", tags[i], shown))
+		color := theme.fg
+		if blocked[i] {
+			color = theme.dim
+		}
+		tag := tags[i] + " "
+		pct := fmt.Sprintf("%.0f%%", shown)
+		c.setClip(x, area.y, area.right(), tag, fgStyle(theme.fg))
+		x += len([]rune(tag))
+		c.setClip(x, area.y, area.right(), pct, fgStyle(color))
+		x += len([]rune(pct))
+		if i+1 < len(windows) {
+			c.setClip(x, area.y, area.right(), " · ", fgStyle(theme.fg))
+			x += 3
+		}
 	}
-	c.setClip(x, area.y, area.right(), strings.Join(parts, " · "), fgStyle(theme.fg))
 }
 
-func (m *model) drawQuotaGaugeLine(c *canvas, area rect, window provider.RateWindow, tag string, displayMode config.QuotaDisplayMode, compact bool, reset string) {
+func (m *model) drawQuotaGaugeLine(c *canvas, area rect, window provider.RateWindow, tag string, displayMode config.QuotaDisplayMode, blocked bool, compact bool, reset string) {
 	theme := m.theme()
 	if area.w <= 0 {
 		return
@@ -259,7 +272,11 @@ func (m *model) drawQuotaGaugeLine(c *canvas, area rect, window provider.RateWin
 		paceKind = pace.Kind
 	}
 	level := quota.Level(window.UsedPercent)
-	color := theme.gaugeColor(level, paceKind)
+	statusColor := theme.gaugeColor(level, paceKind)
+	color := statusColor
+	if blocked {
+		color = theme.dim
+	}
 
 	var expected *float64
 	if pace != nil {
@@ -272,19 +289,22 @@ func (m *model) drawQuotaGaugeLine(c *canvas, area rect, window provider.RateWin
 	}
 
 	if compact {
-		trailing := fmt.Sprintf("%3.0f%%", shown)
+		figure := fmt.Sprintf("%3.0f%%", shown)
+		resetText := ""
 		if reset != "" && window.UsedPercent > 0 && window.UsedPercent < 100 {
-			trailing += " " + reset
+			resetText = " " + reset
 		}
 		label := truncate(tag, max(area.w-22, 3)) + ": "
-		barWidth := area.w - len([]rune(label)) - len([]rune(trailing)) - 1
+		barWidth := area.w - len([]rune(label)) - len([]rune(figure)) - len([]rune(resetText)) - 1
 		if barWidth < 1 {
-			c.set(area.x, area.y, truncate(label+trailing, area.w), fgStyle(color))
+			c.set(area.x, area.y, truncate(label+figure+resetText, area.w), fgStyle(color))
 			return
 		}
 		c.set(area.x, area.y, label, boldStyle(theme.fg))
 		drawGauge(c, area.x+len([]rune(label)), area.y, barWidth, shown, expected, color, theme)
-		c.set(area.x+len([]rune(label))+barWidth+1, area.y, trailing, fgStyle(color))
+		x := area.x + len([]rune(label)) + barWidth + 1
+		c.set(x, area.y, figure, fgStyle(color))
+		c.set(x+len([]rune(figure)), area.y, resetText, fgStyle(statusColor))
 		return
 	}
 	drawGauge(c, area.x, area.y, area.w, shown, expected, color, theme)
@@ -318,7 +338,7 @@ func drawGauge(c *canvas, x, y, width int, percent float64, expected *float64, c
 	}
 }
 
-func (m *model) drawQuotaDetailLine(c *canvas, area rect, window provider.RateWindow, tag string, displayMode config.QuotaDisplayMode) {
+func (m *model) drawQuotaDetailLine(c *canvas, area rect, window provider.RateWindow, tag string, displayMode config.QuotaDisplayMode, blocked bool) {
 	theme := m.theme()
 	if area.w <= 0 {
 		return
@@ -332,11 +352,15 @@ func (m *model) drawQuotaDetailLine(c *canvas, area rect, window provider.RateWi
 	if pace != nil {
 		paceKind = pace.Kind
 	}
-	color := theme.gaugeColor(level, paceKind)
+	statusColor := theme.gaugeColor(level, paceKind)
+	color := statusColor
+	if blocked {
+		color = theme.dim
+	}
 	fullyReset := window.UsedPercent <= 0
 	if !fullyReset && window.ResetsAt != nil {
 		reset := "reset " + formatResetDuration(time.Until(*window.ResetsAt))
-		c.set(x, area.y, reset, fgStyle(color))
+		c.set(x, area.y, reset, fgStyle(statusColor))
 		x += len([]rune(reset)) + 3
 	}
 	remaining := max(100-window.UsedPercent, 0)
@@ -351,6 +375,9 @@ func (m *model) drawQuotaDetailLine(c *canvas, area rect, window provider.RateWi
 	}
 	if pace != nil {
 		text, paceColor := paceText(theme, pace)
+		if blocked {
+			paceColor = theme.dim
+		}
 		x += 3
 		c.set(x, area.y, truncate(text, max(area.right()-x, 0)), fgStyle(paceColor))
 	}

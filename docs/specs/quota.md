@@ -67,6 +67,30 @@ display modes, including when the marker falls inside the filled share. In
 `used` mode the marker sits at `expected`; in `remaining` mode it sits at
 `100 - expected`. A window without a pace draws no marker.
 
+### Blocked windows
+
+A shorter window that still has quota left is unusable while a longer window
+over the same models is used up, and showing it in the normal good or warn
+color reads as "quota available" at first glance. Such a window is blocked.
+
+Within one snapshot and one group (the same `family`; windows without a family
+form one group, as in "Order"), a window is blocked when its own `usedPercent`
+is below 100 and another window in the same group whose known `periodMs` is
+strictly longer has `usedPercent` ≥ 100. Windows with unknown `periodMs`
+neither block nor are blocked, equal periods never block each other, and one
+group never affects another or another provider. An exhausted 5-hour window
+blocks nothing: the longer window still has quota and is not misleading.
+
+A blocked window draws its gauge fill, its percentage figure and its pace text
+in the theme's muted color instead of the status color: on the web the fill
+uses `--faint` and the figure and pace text `--muted`; in the TUI all three use
+`dim`. The muted fill stays distinguishable from the gauge track in both dark
+and light themes. Labels, reset text and the pace marker are unchanged, the
+provider status dot keeps its own rule, and an exhausted window keeps the danger
+color. Each surface decides blocking from the full window list of the snapshot,
+even when it shows only some of the windows. Blocking is presentation only: the
+snapshot, the API and the observation history do not carry it.
+
 ## Credentials are read-only
 
 TokenPulse never refreshes, rotates, or writes an agent's credentials. A

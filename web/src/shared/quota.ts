@@ -46,6 +46,27 @@ export function quotaPace(
   return { kind: "behind", expectedPercent: expected, deficit };
 }
 
+export interface QuotaBlockedWindowInput {
+  family?: string;
+  usedPercent: number;
+  periodMs: number | null;
+}
+
+export function quotaBlocked(windows: QuotaBlockedWindowInput[]): boolean[] {
+  return windows.map(
+    (w) =>
+      w.usedPercent < 100 &&
+      w.periodMs !== null &&
+      windows.some(
+        (o) =>
+          (o.family ?? "") === (w.family ?? "") &&
+          o.usedPercent >= 100 &&
+          o.periodMs !== null &&
+          o.periodMs > w.periodMs!
+      )
+  );
+}
+
 export function quotaDot(
   snapshots: Array<{ snapshot?: { windows: Array<{ usedPercent: number }> } | null }>
 ): "warn" | "danger" | null {
