@@ -2,7 +2,7 @@ import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from "s
 import { createScrollNavHandler, setting, state } from "../store";
 import { fetchQuota } from "../api";
 import { QUOTA_PROVIDER_KEYS as ORDERED_PROVIDERS, QUOTA_PROVIDER_NAMES, scanIntervalToMs } from "../shared/defaults";
-import { quotaLevel, quotaPace } from "../shared/quota";
+import { quotaBlocked, quotaLevel, quotaPace } from "../shared/quota";
 import { formatMoney } from "../shared/money";
 import { FeatureDisabledNotice, Icon } from "./ui";
 import { t } from "../i18n";
@@ -275,6 +275,8 @@ export function QuotaPage() {
             <div style={{ "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "12px" }}>
             <For each={enabledProviders()}>
               {(p) => {
+                const blocked = quotaBlocked(p.snapshot?.windows ?? []);
+
                 const providerDotColor = () => {
                   const windows = p.snapshot?.windows ?? [];
                   const colors = windows.map((w) => windowStatusColor(w.usedPercent, quotaPace(w, now())));
@@ -357,10 +359,11 @@ export function QuotaPage() {
 
                         {/* Windows */}
                         <For each={p.snapshot?.windows ?? []}>
-                          {(w) => {
+                          {(w, i) => {
                             const u = () => w.usedPercent;
                             const lvl = () => quotaLevel(u());
                             const pResult = () => quotaPace(w, now());
+                            const isBlocked = () => blocked[i()] === true;
 
                             const displayWindowLabel = (label: string) => {
                               const lower = label.trim().toLowerCase();
@@ -390,7 +393,7 @@ export function QuotaPage() {
 
                             const statusColor = () => windowStatusColor(u(), pResult());
 
-                            const barColor = () => statusColor();
+                            const barColor = () => (isBlocked() ? "var(--faint)" : statusColor());
 
                             const markerPos = () => {
                               const pace = pResult();
@@ -405,6 +408,7 @@ export function QuotaPage() {
                                 : t("quota.remaining", { pct: Math.round(Math.max(0, 100 - u())).toString() });
 
                             const firstColor = () => {
+                              if (isBlocked()) return "var(--muted)";
                               if (statusColor() === "var(--danger)") return "var(--danger)";
                               if (statusColor() === "var(--warn)") return "var(--warn)";
                               return "var(--fg)";
@@ -427,6 +431,8 @@ export function QuotaPage() {
                                 color: "var(--addfg)",
                               };
                             };
+
+                            const paceColor = () => (isBlocked() ? "var(--muted)" : paceInfo()!.color);
 
                             const bigPct = () => `${Math.round(used() ? u() : Math.max(0, 100 - u()))}%`;
 
@@ -490,8 +496,8 @@ export function QuotaPage() {
                                     <span
                                       class="tp-pill"
                                       style={{
-                                        color: paceInfo()!.color,
-                                        background: `color-mix(in srgb, ${paceInfo()!.color} 14%, transparent)`,
+                                        color: paceColor(),
+                                        background: `color-mix(in srgb, ${paceColor()} 14%, transparent)`,
                                         "font-size": "11px",
                                       }}
                                     >
