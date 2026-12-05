@@ -39,7 +39,9 @@ to `serve.sock` when a runtime is running, or acquires `runtime.lock` directly.
 - `tokenpulse config show` — provider states, display settings and per-agent
   Keeper rows with the resolved model.
 - `tokenpulse config enable|disable <provider>` — only quota providers.
-- `tokenpulse config set KEY=VALUE` — see `config.md`.
+- `tokenpulse config set KEY=VALUE` — see `config.md`. With `serve` running,
+  `enable`, `disable` and `set` send one validated patch over its Unix socket
+  instead of rewriting `config.toml` behind the daemon.
 - `tokenpulse config test-notification` — fires one sample recovery at the
   configured level.
 - `tokenpulse reprice [--apply --yes --expect <fingerprint>] [--json]` — see
