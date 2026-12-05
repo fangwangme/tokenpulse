@@ -20,6 +20,15 @@ import (
 
 const canonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
 
+func canonicalSourceName(source string) string {
+	switch source {
+	case "antigravity-cli", "antigravity-desktop", "antigravity-ide":
+		return "antigravity"
+	default:
+		return source
+	}
+}
+
 const refreshSlackDays = 1
 const fallbackLookbackDays = 2
 
@@ -119,10 +128,7 @@ func (s *Store) CheckStaleParserVersions(versions map[string]string) (map[string
 		if err := rows.Scan(&source, &version); err != nil {
 			return nil, err
 		}
-		canonical := source
-		if source == "antigravity" || source == "antigravity-cli" || source == "antigravity-desktop" || source == "antigravity-ide" {
-			canonical = "antigravity"
-		}
+		canonical := canonicalSourceName(source)
 		if expected, ok := versions[canonical]; ok && version != expected {
 			stale[canonical] = true
 		}
@@ -202,7 +208,14 @@ func (s *Store) SourceHealth() (map[string]SourceHealth, error) {
 		if err := rows.Scan(&source, &health.LastAttemptAt, &health.LastSuccessAt, &health.Error); err != nil {
 			return nil, err
 		}
-		out[source] = health
+		canonical := canonicalSourceName(source)
+		merged := out[canonical]
+		if health.LastAttemptAt >= merged.LastAttemptAt {
+			merged.Error = health.Error
+		}
+		merged.LastAttemptAt = max(merged.LastAttemptAt, health.LastAttemptAt)
+		merged.LastSuccessAt = max(merged.LastSuccessAt, health.LastSuccessAt)
+		out[canonical] = merged
 	}
 	return out, rows.Err()
 }
@@ -219,15 +232,23 @@ func (s *Store) lastRefreshStartedMs(source string) (*int64, error) {
 		return nil, err
 	}
 	defer db.Close()
-	var value int64
-	err = db.QueryRow("SELECT last_refresh_started_ms FROM source_refresh_state WHERE source = ?1", source).Scan(&value)
+	var value sql.NullInt64
+	if canonicalSourceName(source) == "antigravity" {
+		err = db.QueryRow(`SELECT MAX(last_refresh_started_ms) FROM source_refresh_state
+            WHERE source IN ('antigravity', 'antigravity-cli', 'antigravity-desktop', 'antigravity-ide')`).Scan(&value)
+	} else {
+		err = db.QueryRow("SELECT last_refresh_started_ms FROM source_refresh_state WHERE source = ?1", source).Scan(&value)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &value, nil
+	if !value.Valid {
+		return nil, nil
+	}
+	return &value.Int64, nil
 }
 
 // DefaultSince is where an incremental refresh starts: just before the
@@ -802,14 +823,23 @@ func collapseCrossClientDuplicates(tx *sql.Tx, sources map[string]bool, affected
 	return nil
 }
 
-const dedupedDaySQL = `SELECT date, %s AS source, session_id, message_key,
-        MAX(provider_id) AS provider_id, MAX(canonical_model_id) AS canonical_model_id,
-        MAX(input_tokens) AS input_tokens, MAX(output_tokens) AS output_tokens,
-        MAX(cache_read_tokens) AS cache_read_tokens, MAX(cache_write_tokens) AS cache_write_tokens,
-        MAX(reasoning_tokens) AS reasoning_tokens, MAX(total_tokens) AS total_tokens,
-        MAX(cost_usd) AS cost_usd
-    FROM usage_messages WHERE date = ?1
-    GROUP BY date, %s, session_id, message_key`
+const dedupedDaySQL = `WITH filtered AS (
+        SELECT date, %s AS source, session_id, message_key, provider_id, canonical_model_id,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+            total_tokens, cost_usd, rowid AS source_rowid,
+            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
+        FROM usage_messages WHERE date = ?1
+    ), ranked AS (
+        SELECT filtered.*, ROW_NUMBER() OVER (
+            PARTITION BY source, message_key
+            ORDER BY source_rank, total_tokens DESC, source_rowid DESC
+        ) AS rn
+        FROM filtered
+    )
+    SELECT date, source, session_id, message_key, provider_id, canonical_model_id,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+        total_tokens, cost_usd
+    FROM ranked WHERE source <> 'antigravity' OR rn = 1`
 
 func RebuildDaily(tx *sql.Tx, date string, now int64) error {
 	if _, err := tx.Exec("DELETE FROM daily_model_usage WHERE date = ?1", date); err != nil {
@@ -818,7 +848,7 @@ func RebuildDaily(tx *sql.Tx, date string, now int64) error {
 	if _, err := tx.Exec("DELETE FROM daily_session_usage WHERE date = ?1", date); err != nil {
 		return err
 	}
-	deduped := fmt.Sprintf(dedupedDaySQL, canonicalSourceSQL, canonicalSourceSQL)
+	deduped := fmt.Sprintf(dedupedDaySQL, canonicalSourceSQL)
 	if _, err := tx.Exec(`INSERT INTO daily_model_usage (
         date, source, provider_id, model_id,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -902,9 +932,6 @@ func ensureUsageSchema(db *sql.DB, path string) error {
 	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_usage_messages_unpriced ON usage_messages(canonical_model_id, date) WHERE unpriced = 1;"); err != nil {
 		return err
 	}
-	if err := migrateLegacySources(db); err != nil {
-		return err
-	}
 	if err := rebuildMissingRollups(db); err != nil {
 		return err
 	}
@@ -925,38 +952,6 @@ func canonicalModelIDsCurrent(db *sql.DB) bool {
 		return false
 	}
 	return value == canonicalModelVersion
-}
-
-func migrateLegacySources(db *sql.DB) error {
-	var done string
-	if err := db.QueryRow("SELECT value FROM app_state WHERE key = 'legacy_source_migration'").Scan(&done); err == nil && done == "1" {
-		return nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO usage_messages
-        (source, client, provider_id, model_id, canonical_model_id, session_id, message_key,
-         timestamp_ms, date, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-         reasoning_tokens, total_tokens, cost_usd, pricing_day, parser_version, served_model, unpriced)
-        SELECT 'antigravity', client, provider_id, model_id, canonical_model_id, session_id, message_key,
-         timestamp_ms, date, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-         reasoning_tokens, total_tokens, cost_usd, pricing_day, parser_version, served_model, unpriced
-        FROM usage_messages
-        WHERE source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide')`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM usage_messages
-        WHERE source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide')`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO app_state (key, value) VALUES ('legacy_source_migration', '1')
-        ON CONFLICT(key) DO UPDATE SET value = '1'`); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 func rebuildMissingRollups(db *sql.DB) error {
@@ -1330,13 +1325,27 @@ func (s *Store) LoadRawModelsForDate(date string) ([]RawModelRow, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT `+canonicalSourceSQL+` AS source,
-        COALESCE(NULLIF(served_model, ''), model_id) AS raw_model_id, model_id AS tier_model_id,
-        MAX(canonical_model_id), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
-        SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd), COUNT(*), COUNT(DISTINCT session_id)
+	rows, err := db.Query(`WITH filtered AS (
+        SELECT rowid, `+canonicalSourceSQL+` AS canonical_source,
+            COALESCE(NULLIF(served_model, ''), model_id) AS raw_model_id, model_id AS tier_model_id,
+            canonical_model_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            reasoning_tokens, total_tokens, cost_usd, session_id, message_key,
+            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
         FROM usage_messages WHERE date = ?1
-        GROUP BY `+canonicalSourceSQL+`, COALESCE(NULLIF(served_model, ''), model_id), model_id
-        ORDER BY total_tokens DESC, cost_usd DESC`, date)
+    ), ranked AS (
+        SELECT filtered.*, ROW_NUMBER() OVER (
+            PARTITION BY canonical_source, message_key
+            ORDER BY source_rank, total_tokens DESC, rowid DESC
+        ) AS rn
+        FROM filtered
+    )
+    SELECT canonical_source AS source, raw_model_id, tier_model_id,
+        MAX(canonical_model_id), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
+        SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd),
+        COUNT(*), COUNT(DISTINCT session_id)
+    FROM ranked WHERE canonical_source <> 'antigravity' OR rn = 1
+    GROUP BY canonical_source, raw_model_id, tier_model_id
+    ORDER BY total_tokens DESC, cost_usd DESC`, date)
 	if err != nil {
 		return nil, err
 	}
@@ -1365,7 +1374,7 @@ func (s *Store) LoadSummaryCounts(from, to *time.Time, sources []string) (int, i
 		"SELECT date, " + canonicalSourceSQL + " AS source, session_id, message_key FROM usage_messages WHERE 1=1"
 	args := []any{}
 	query, args = appendRangeAndSources(query, args, from, to, sources)
-	query += " GROUP BY date, " + canonicalSourceSQL + ", session_id, message_key)"
+	query += " GROUP BY date, " + canonicalSourceSQL + ", message_key)"
 	var messages, sessions int
 	err = db.QueryRow(query, args...).Scan(&messages, &sessions)
 	return messages, sessions, err
@@ -1506,14 +1515,15 @@ func (s *Store) LoadModelSummaries(from, to *time.Time, sources []string) ([]str
 	query := `WITH filtered AS (
         SELECT rowid, canonical_model_id, provider_id, session_id, cost_usd, total_tokens,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, client, message_key,
-            ` + canonicalSourceSQL + ` AS canonical_source
+            ` + canonicalSourceSQL + ` AS canonical_source,
+            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
         FROM usage_messages WHERE 1=1`
 	args := []any{}
 	query, args = appendRangeAndSources(query, args, from, to, sources)
 	query += `), ranked AS (
         SELECT filtered.*, ROW_NUMBER() OVER (
             PARTITION BY canonical_source, message_key
-            ORDER BY total_tokens DESC, client ASC, rowid ASC
+            ORDER BY source_rank, total_tokens DESC, client ASC, rowid ASC
         ) AS rn
         FROM filtered
     ), deduped AS (

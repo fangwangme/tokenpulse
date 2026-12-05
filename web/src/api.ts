@@ -310,9 +310,9 @@ function mapQuota(raw: RawQuota): QuotaProviderState[] {
 let quotaInFlight: Promise<void> | null = null;
 let quotaLoads = 0;
 
-async function performQuotaLoad(refresh: boolean): Promise<void> {
+async function performQuotaLoad(refresh: boolean, auto = false): Promise<void> {
   if (refresh) {
-    const res = await requestRefresh({ usage: false, quota: true });
+    const res = await requestRefresh({ usage: false, quota: true }, auto);
     if (res.throttled && !res.accepted && state.quotaSnapshots.length > 0) {
       return;
     }
@@ -323,11 +323,11 @@ async function performQuotaLoad(refresh: boolean): Promise<void> {
   if (raw.fetchedAt) state.quotaUpdated = raw.fetchedAt;
 }
 
-export function loadQuota(refresh = false): Promise<void> {
+export function loadQuota(refresh = false, auto = false): Promise<void> {
   if (!refresh && quotaInFlight) return quotaInFlight;
   quotaLoads += 1;
   state.quotaLoading = true;
-  const run = performQuotaLoad(refresh).finally(() => {
+  const run = performQuotaLoad(refresh, auto).finally(() => {
     quotaLoads -= 1;
     if (quotaLoads === 0) state.quotaLoading = false;
   });
@@ -340,8 +340,8 @@ export function loadQuota(refresh = false): Promise<void> {
   return run;
 }
 
-export async function fetchQuota(refresh = false): Promise<void> {
-  return loadQuota(refresh);
+export async function fetchQuota(refresh = false, auto = false): Promise<void> {
+  return loadQuota(refresh, auto);
 }
 
 export async function patchSettings(updates: Record<string, unknown>): Promise<void> {

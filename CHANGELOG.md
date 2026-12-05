@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Manual remote lifecycle**: `tokenpulse remote start|stop` starts or stops a detached `serve` without systemctl or launchctl; `start` is idempotent, `stop` follows the reported management mode, and `status` shows that mode.
 
 ### Changed
+- **Antigravity provenance**: legacy `antigravity-cli`, `antigravity-desktop`, and `antigravity-ide` rows stay in the ledger; reports map them to `antigravity` and prefer a canonical row by `message_key`, so duplicate variants count once.
 - **Faster reports**: period, day, company and model aggregations read the daily rollup, cached reports are checked before SQLite and returned defensively, and the report cache holds 64 entries.
-- **Keeper safety**: commands run in their own process group and are killed as a group on timeout, model-resolution failures are recorded, failed daily wakeups retry after a cooldown, and `keeper_state.json` writes atomically.
+- **Keeper safety**: commands run in their own process group and are killed as a group on timeout, model-resolution failures are recorded, failed daily wakeups retry at 15/30/60 minutes up to three times within the same local day, and `keeper_state.json` writes atomically.
 - **Settings**: phone and CLI settings share one validated patch path, and a running `serve` keeps its last good configuration when `config.toml` fails to parse, reporting `configError`.
 - **TUI Selected Day**: the activity panel prints the full `Sessions` label instead of `Sess`.
 - **CLI**: `--csv daily` emits one row per date and source, `--raw` refreshes the ledger unless `--no-scan`, `--csv` conflicts with `--json`, and `--date` requires `--raw`.
@@ -25,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Parsers**: OpenCode scan errors and missing timestamps no longer produce synthetic rows, Codex keeps total-only compacted steps, Pi missing timestamps stay stable, Gemini ignores empty session ids and zero-token rows, and Copilot keys no longer collide.
 - **Incremental scanning**: parser cursors are committed only after the ledger ingestion succeeds, so a transient database failure is retried on the next scan instead of treating the files as unchanged.
 - **Report cache**: a report computed during a concurrent `Clear` can no longer repopulate stale data, metadata is generation-guarded, and the read handle is synchronized with shutdown.
-- **Keeper**: the TUI and Web show executions newest-first, and daily failure retries stop at local midnight instead of stamping the next day as already triggered.
-- **Refresh controls**: the attached TUI offers the `0` interval again; manual refreshes keep the 60-second cooldown, foreground automatic refreshes use the 5-minute window, and automatic refreshes no longer show throttle toast or status banners.
+- **Keeper**: the TUI and Web show executions newest-first, and daily failure retries stop at local midnight and after three backoff attempts instead of stamping the next day as already triggered.
+- **Refresh controls**: the attached TUI offers the `0` interval again; manual refreshes keep the 60-second cooldown, foreground automatic refreshes use the 5-minute window on both Usage and Quota pages, and automatic refreshes no longer show throttle toast or status banners.
 - **Remote safety**: quota and usage reads no longer race on cached slices, `/api/quota` strips accounts per `account_display`, `/api/keeper` returns newest-first with a bounded limit, pairing rate limits use the proxy-appended forwarded identity instead of a spoofable first entry, and WebSocket broadcasts no longer block on a stalled phone.
 - **Frontend build**: the tracked `web/dist/index.html` stays the documented placeholder, so a plain `go build` no longer embeds hashes for missing JavaScript and CSS assets.
 - **Notifications**: the TUI and headless daemon no longer write BEL or OSC 9 to stdout, and Linux terminal notifications ring once.

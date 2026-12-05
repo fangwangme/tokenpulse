@@ -64,11 +64,24 @@ const (
 	pingTimeout           = 120 * time.Second
 	pingKillGrace         = 5 * time.Second
 	dailyCatchUpMinutes   = 120
-	dailyRetryCooldown    = 15 * time.Minute
+	dailyRetryMaxAttempts = 3
 	unstartedMargin       = 4 * time.Hour
 	weeklySuccessCooldown = 5 * time.Hour
 	weeklyFailureCooldown = time.Hour
 )
+
+func dailyRetryDelay(attempt int) time.Duration {
+	switch attempt {
+	case 1:
+		return 15 * time.Minute
+	case 2:
+		return 30 * time.Minute
+	case 3:
+		return 60 * time.Minute
+	default:
+		return 0
+	}
+}
 
 // FormatCommand substitutes {model} and {prompt} as shell-quoted tokens.
 func FormatCommand(template, model, prompt string) string {
@@ -409,6 +422,7 @@ func ExtractWeeklyResetTime(snapshot *provider.QuotaSnapshot, group *string) *ti
 type TriggerState struct {
 	DailyTriggered  map[string]string    `json:"daily_triggered"`
 	DailyRetryAfter map[string]time.Time `json:"daily_retry_after"`
+	DailyRetryCount map[string]int       `json:"daily_retry_count"`
 	WeeklyTriggered map[string]time.Time `json:"weekly_triggered"`
 	WeeklyFailed    map[string]bool      `json:"weekly_failed"`
 }
@@ -416,7 +430,8 @@ type TriggerState struct {
 func LoadState(path string) TriggerState {
 	state := TriggerState{
 		DailyTriggered: map[string]string{}, DailyRetryAfter: map[string]time.Time{},
-		WeeklyTriggered: map[string]time.Time{}, WeeklyFailed: map[string]bool{},
+		DailyRetryCount: map[string]int{}, WeeklyTriggered: map[string]time.Time{},
+		WeeklyFailed: map[string]bool{},
 	}
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -425,6 +440,7 @@ func LoadState(path string) TriggerState {
 	var raw struct {
 		DailyTriggered  map[string]string    `json:"daily_triggered"`
 		DailyRetryAfter map[string]time.Time `json:"daily_retry_after"`
+		DailyRetryCount map[string]int       `json:"daily_retry_count"`
 		WeeklyTriggered map[string]time.Time `json:"weekly_triggered"`
 		WeeklyFailed    []string             `json:"weekly_failed"`
 	}
@@ -436,6 +452,9 @@ func LoadState(path string) TriggerState {
 	}
 	if raw.DailyRetryAfter != nil {
 		state.DailyRetryAfter = raw.DailyRetryAfter
+	}
+	if raw.DailyRetryCount != nil {
+		state.DailyRetryCount = raw.DailyRetryCount
 	}
 	if raw.WeeklyTriggered != nil {
 		state.WeeklyTriggered = raw.WeeklyTriggered
@@ -450,9 +469,13 @@ func (s TriggerState) Save(path string) {
 	payload := struct {
 		DailyTriggered  map[string]string    `json:"daily_triggered"`
 		DailyRetryAfter map[string]time.Time `json:"daily_retry_after"`
+		DailyRetryCount map[string]int       `json:"daily_retry_count"`
 		WeeklyTriggered map[string]time.Time `json:"weekly_triggered"`
 		WeeklyFailed    []string             `json:"weekly_failed"`
-	}{s.DailyTriggered, s.DailyRetryAfter, s.WeeklyTriggered, nil}
+	}{
+		DailyTriggered: s.DailyTriggered, DailyRetryAfter: s.DailyRetryAfter,
+		DailyRetryCount: s.DailyRetryCount, WeeklyTriggered: s.WeeklyTriggered,
+	}
 	for key := range s.WeeklyFailed {
 		payload.WeeklyFailed = append(payload.WeeklyFailed, key)
 	}
@@ -613,6 +636,7 @@ func (e *Engine) snapshotLocked() TriggerState {
 	return TriggerState{
 		DailyTriggered:  cloneStringMap(e.State.DailyTriggered),
 		DailyRetryAfter: cloneTimeMap(e.State.DailyRetryAfter),
+		DailyRetryCount: cloneIntMap(e.State.DailyRetryCount),
 		WeeklyTriggered: cloneTimeMap(e.State.WeeklyTriggered),
 		WeeklyFailed:    cloneBoolMap(e.State.WeeklyFailed),
 	}
@@ -634,6 +658,17 @@ func cloneTimeMap(source map[string]time.Time) map[string]time.Time {
 		return map[string]time.Time{}
 	}
 	out := make(map[string]time.Time, len(source))
+	for key, value := range source {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneIntMap(source map[string]int) map[string]int {
+	if source == nil {
+		return map[string]int{}
+	}
+	out := make(map[string]int, len(source))
 	for key, value := range source {
 		out[key] = value
 	}
@@ -716,8 +751,17 @@ func (e *Engine) CheckScheduled(snapshots []provider.QuotaSnapshot, now time.Tim
 			last := e.State.DailyDate(agent, now.Location())
 			retryAt, retrying := e.State.DailyRetryAfter[agent]
 			today := now.Format("2006-01-02")
-			retrying = retrying && e.State.DailyTriggered[agent] == today && !now.Before(retryAt)
+			attempt := e.State.DailyRetryCount[agent]
+			if attempt == 0 && retrying {
+				attempt = 1
+			}
+			retrying = retrying && e.State.DailyTriggered[agent] == today &&
+				attempt > 0 && attempt <= dailyRetryMaxAttempts && !now.Before(retryAt)
 			if retrying || ShouldTriggerDaily(cfg.DailyWakeupTime, last, now) {
+				if !retrying {
+					delete(e.State.DailyRetryAfter, agent)
+					delete(e.State.DailyRetryCount, agent)
+				}
 				e.State.DailyTriggered[agent] = today
 				e.markLocked(agent, true)
 				e.persistLocked()
@@ -808,12 +852,19 @@ func (e *Engine) Finish(request Request, record ExecutionRecord) {
 	case TriggerDaily:
 		if record.Success {
 			delete(e.State.DailyRetryAfter, request.Key)
+			delete(e.State.DailyRetryCount, request.Key)
 		} else {
 			at := record.Timestamp
 			if at.IsZero() {
 				at = time.Now()
 			}
-			e.State.DailyRetryAfter[request.Key] = at.Add(dailyRetryCooldown)
+			attempt := e.State.DailyRetryCount[request.Key] + 1
+			e.State.DailyRetryCount[request.Key] = attempt
+			if delay := dailyRetryDelay(attempt); delay > 0 {
+				e.State.DailyRetryAfter[request.Key] = at.Add(delay)
+			} else {
+				delete(e.State.DailyRetryAfter, request.Key)
+			}
 		}
 		e.persistLocked()
 	case TriggerWeekly:

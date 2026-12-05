@@ -20,11 +20,11 @@ model.
   signals and kills the entire process group so no child agent CLI survives to
   spend quota.
 - `keeper_state.json` is written atomically via temp file, `fsync`, and rename.
-- Daily wakeups track failure and retry after a cooldown rather than
-  suppressing the agent for the entire day when a transient failure (such as
-  offline wake) occurs. Retries stay within the local day of the original
-  trigger, so a late-night failure cannot fire after midnight or stamp the next
-  day as already triggered.
+- Daily wakeups track failure and retry at 15, 30, and 60 minutes, at most
+  three retries, rather than suppressing the agent for the entire day when a
+  transient failure (such as offline wake) occurs. Retries stay within the
+  local day of the original trigger, so a late-night failure cannot fire after
+  midnight or stamp the next day as already triggered.
 
 ## Weekly targets
 

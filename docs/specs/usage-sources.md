@@ -169,4 +169,7 @@ Desktop, IDE, CLI. Usage rows are re-resolved on every read from
 `model_enum`/`served_model` (see `antigravity-model-aliases.md`), and a changed
 row re-stamps its session so the ingest carries the correction into the ledger.
 The cache is read incrementally from the window plus every session synced within
-it.
+it. The ledger keeps each runtime's original source and client. Reports map
+`antigravity-cli`, `antigravity-desktop` and `antigravity-ide` to `antigravity`
+and keep one row per `message_key`, preferring a canonical `antigravity` row
+over a legacy runtime row with the same key.

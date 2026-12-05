@@ -80,7 +80,9 @@ cost). Selecting a day with usage opens its day detail.
   inside `tokens` only.
 - **Cache hit** = cache read ÷ total tokens × 100, rounded to two decimals; 0
   when the total is 0.
-- **Messages** counts ledger messages after the ledger's own de-duplication.
+- **Messages** counts ledger messages after the ledger's own de-duplication: one
+  row per canonical source and `message_key`; a canonical `antigravity` row
+  wins over a legacy runtime variant with the same key.
 - **Sessions** counts distinct `(canonical source, session id)` pairs inside the
   range. A range total is never the sum of daily session counts: one session
   spanning two days is one session in the range.

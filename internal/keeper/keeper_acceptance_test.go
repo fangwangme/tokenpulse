@@ -110,6 +110,40 @@ func TestAcceptanceDailyFailureAllowsRetry(t *testing.T) {
 	}
 }
 
+func TestAcceptanceDailyRetryStopsAfterBackoff(t *testing.T) {
+	dir := t.TempDir()
+	engine := NewEngine(dailyRetryTestConfig("10:30"), filepath.Join(dir, "keeper_state.json"))
+
+	first := time.Date(2026, 11, 25, 10, 35, 0, 0, time.Local)
+	reqs := engine.CheckScheduled(nil, first)
+	if len(reqs) != 1 {
+		t.Fatalf("initial daily requests = %+v", reqs)
+	}
+	engine.Finish(reqs[0], ExecutionRecord{Timestamp: first, Success: false})
+
+	for _, retryAt := range []time.Time{
+		time.Date(2026, 11, 25, 10, 50, 0, 0, time.Local),
+		time.Date(2026, 11, 25, 11, 20, 0, 0, time.Local),
+		time.Date(2026, 11, 25, 12, 20, 0, 0, time.Local),
+	} {
+		reqs = engine.CheckScheduled(nil, retryAt)
+		if len(reqs) != 1 || reqs[0].Trigger != TriggerDaily {
+			t.Fatalf("retry at %s = %+v", retryAt.Format("15:04"), reqs)
+		}
+		engine.Finish(reqs[0], ExecutionRecord{Timestamp: retryAt, Success: false})
+	}
+
+	after := time.Date(2026, 11, 25, 12, 21, 0, 0, time.Local)
+	if reqs = engine.CheckScheduled(nil, after); len(reqs) != 0 {
+		t.Fatalf("retry after three backoff attempts = %+v", reqs)
+	}
+	nextDay := time.Date(2026, 11, 26, 10, 35, 0, 0, time.Local)
+	reqs = engine.CheckScheduled(nil, nextDay)
+	if len(reqs) != 1 || reqs[0].Trigger != TriggerDaily {
+		t.Fatalf("next day daily request = %+v", reqs)
+	}
+}
+
 func TestAcceptanceDailyRetryDoesNotCrossMidnight(t *testing.T) {
 	dir := t.TempDir()
 	engine := NewEngine(dailyRetryTestConfig("23:45"), filepath.Join(dir, "keeper_state.json"))

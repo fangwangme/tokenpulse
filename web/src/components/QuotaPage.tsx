@@ -40,7 +40,7 @@ export function QuotaPage() {
     if (isLoading()) return;
     const staleMs = scanIntervalToMs(state.usageScanInterval) + 30_000;
     if (state.quotaUpdated === null || Date.now() - state.quotaUpdated > staleMs) {
-      void fetchQuota(state.usageScanInterval === "off");
+      void fetchQuota(state.usageScanInterval === "off", true);
     }
   };
 
