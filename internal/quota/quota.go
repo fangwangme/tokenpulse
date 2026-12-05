@@ -88,11 +88,11 @@ func ComputePace(window provider.RateWindow, now time.Time) *Pace {
 func Blocked(windows []provider.RateWindow) []bool {
 	blocked := make([]bool, len(windows))
 	for index, window := range windows {
-		if window.UsedPercent >= 100 || window.PeriodMs == nil {
+		if window.UsedPercent >= 99.5 || window.PeriodMs == nil {
 			continue
 		}
 		for _, other := range windows {
-			if other.Family == window.Family && other.UsedPercent >= 100 && other.PeriodMs != nil && *other.PeriodMs > *window.PeriodMs {
+			if other.Family == window.Family && other.UsedPercent >= 99.5 && other.PeriodMs != nil && *other.PeriodMs > *window.PeriodMs {
 				blocked[index] = true
 				break
 			}
