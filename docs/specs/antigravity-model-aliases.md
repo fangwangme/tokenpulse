@@ -25,7 +25,9 @@ Every generation reports two identities:
 5. `unknown`.
 
 Both raw identities are stored on each cached usage row (`model_enum`,
-`served_model`) and re-resolved on every read. A session whose id changes is
+`served_model`) and re-resolved on incremental scans for recently dated or
+synced rows (or across the full cache when `--rebuild-all` is set or the
+`(aliases, releases)` fingerprint changes). A session whose id changes is
 re-stamped, so an alias learned later corrects history in the cache and, via
 the incremental ingest, in the ledger.
 

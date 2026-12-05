@@ -13,9 +13,10 @@ replaces them with a fresh parse.
   honored as requested and never clamped forward.
 - Append-only JSONL sources (Claude, Codex, Copilot, Gemini JSONL, Pi) track
   per-file cursors `(path, mtime_ns, size, byte_offset, parser_version)` so
-  unchanged files skip in O(1) stat and pure appends resume from `byte_offset`,
-  falling back to a full re-read on truncation, replacement, or parser version
-  change.
+  unchanged files skip in O(1) stat while changed, truncated, replaced, or
+  upgraded-parser files are re-parsed in full. Cursors are committed only after
+  ledger ingestion succeeds, so a transient database failure is retried on the
+  next scan.
 - A narrow run (`--since`, `--refresh-days`, `--rebuild-all`, or a stale parser)
   does not advance `source_refresh_state`.
 - Each scan records per-source health (`lastAttemptAt`, `lastSuccessAt`,
@@ -99,8 +100,9 @@ updates them. `message`/`assistant` entries with role `assistant`, usage and a
 non-zero total count. Usage accepts `input`/`output` or `input_tokens`/
 `output_tokens`, plus `cacheRead`/`cacheWrite`. The message's own model and
 provider win, then the session's, then model-based detection. The key is
-`responseId`, else the entry id, else session, timestamp and model. A numeric
-timestamp is milliseconds; an RFC3339 string is parsed.
+`responseId`, else the entry id, else `session:lineNumber:model`. A numeric
+timestamp is milliseconds; an RFC3339 string is parsed; a missing timestamp
+falls back to the file's modification time so rows stay stable across re-scans.
 
 ## Copilot (`copilot-v3`)
 
@@ -146,8 +148,9 @@ Cache: `antigravity-cache/cache.db` in the data directory, with `sessions`
 `parser_version`, `model_enum`, `served_model`).
 
 Local conversations: SQLite databases of at least 20 characters under
-`~/.gemini/antigravity-cli/conversations` (CLI) and
-`~/.gemini/antigravity/conversations` (Desktop). Each `gen_metadata.data` blob
+`~/.gemini/antigravity/conversations` (Desktop),
+`~/.gemini/antigravity-ide/conversations` (IDE), and
+`~/.gemini/antigravity-cli/conversations` (CLI). Each `gen_metadata.data` blob
 is decoded as protobuf: outer field 4 request UUID, field 1 payload; payload
 field 4 usage (`.2` input, `.3` total output, `.5` cache read, `.9` thinking,
 `.10` response output, `.11` response id), field 19 served name, field 20
@@ -165,9 +168,11 @@ A transaction writes each session's rows as
 `{client}:{session_id}:{raw_message_key}` with
 `raw_message_key = response_id` or `timestamp:model:step`. Reading the cache
 dedups by `(session_id, message_key)`: widest total first, then runtime priority
-Desktop, IDE, CLI. Usage rows are re-resolved on every read from
-`model_enum`/`served_model` (see `antigravity-model-aliases.md`), and a changed
-row re-stamps its session so the ingest carries the correction into the ledger.
+Desktop, IDE, CLI. Incremental runs scope model re-resolution from
+`model_enum`/`served_model` (see `antigravity-model-aliases.md`) to recently
+dated or synced rows, and run a full-table pass when `--rebuild-all` is set or
+the `(aliases, releases)` fingerprint changes; a changed row re-stamps its
+session so the ingest carries the correction into the ledger.
 The cache is read incrementally from the window plus every session synced within
 it. The ledger keeps each runtime's original source and client. Reports map
 `antigravity-cli`, `antigravity-desktop` and `antigravity-ide` to `antigravity`

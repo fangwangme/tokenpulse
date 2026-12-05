@@ -49,8 +49,8 @@ while an extra ping costs one tiny prompt, so the rule is chosen to never
 miss a reset: it looks at the window's current state, not at a change
 between two refreshes, and needs no memory of earlier snapshots.
 
-On every quota refresh the TUI receives, a weekly ping fires for a target
-when both hold:
+On every quota refresh the runtime completes (and on each scheduled Keeper
+check), a weekly ping fires for a target when both hold:
 
 - **The window has not started**: it is 0% used and its `resets_at` is more
   than its period minus 4 hours away (6 days 20 hours for a 7d window). A
@@ -60,10 +60,10 @@ when both hold:
   not started.
 - **The key is past its cooldown**: 5 hours after the key's last weekly ping
   if that ping succeeded, 1 hour if it failed. The cooldown runs from when
-  the ping started (its last-fired time in `keeper_state.json`); the keys
-  whose last weekly ping failed are kept there as `weekly_failed`. The
-  success cooldown is longer than the 4-hour margin, so the window a ping
-  just started is never pinged again for the same cycle.
+  the ping started (its last-fired time in `keeper_state.json`); only keys
+  whose last weekly ping failed are stored in `weekly_failed`, and a success
+  removes the key. The success cooldown is longer than the 4-hour margin, so
+  the window a ping just started is never pinged again for the same cycle.
 
 This covers a reset that happened while TokenPulse was not running
 (including an early reset by the provider), a failed ping, a switch turned

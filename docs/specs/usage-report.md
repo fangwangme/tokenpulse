@@ -46,7 +46,8 @@ Each report carries the totals of a comparison range next to its own, or none:
 - `year` and `all` — no comparison.
 - A single day that is today — the same weekday one week earlier, counting only
   messages whose local time of day is at or before the current minute
-  (`untilMinutes`, minutes after local midnight).
+  (`untilMinutes`, minutes after local midnight), after the same canonical-source
+  and `message_key` dedup as the daily rollup.
 - Any other single day — the same weekday one week earlier, the whole day.
 - A period of N days — the N days just before it.
 - No comparison when the comparison range starts before the first day with
@@ -115,6 +116,7 @@ cost). Selecting a day with usage opens its day detail.
 | `comparison` | `{ from, to, untilMinutes?, totals }` or null |
 | `days` | one `UsageDaySummary` per date with usage, newest first |
 | `models` | one `UsageModelSummary` per canonical model, by tokens descending |
+| `layout` | heatmap layout for the range (`strip`, `week-rows`, or `week-columns`) |
 
 `UsageTotals` = `{ cost, tokens, input, output, cacheRead, cacheWrite, messages,
 sessions }`. A day summary adds `date` and optional `companies` — per-company

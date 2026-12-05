@@ -45,9 +45,10 @@ to `serve.sock` when a runtime is running, or acquires `runtime.lock` directly.
 - `tokenpulse reprice [--apply --yes --expect <fingerprint>] [--json]` — see
   `pricing.md`.
 - `tokenpulse serve ...` — see `remote.md`.
-- `tokenpulse remote reset-token|url|status` — resets the token and sessions;
-  prints the pairing URL and QR; reports the local socket and a human-readable
-  last-scan time.
+- `tokenpulse remote start|stop|status|url|reset-token` — starts or stops a
+  detached `serve` (`remote.md` "Manual lifecycle"); reports the local socket,
+  management mode, and last-scan time; prints the pairing URL and QR; or resets
+  the token and invalidates all sessions.
 - `tokenpulse service install|uninstall|status` — see `remote.md` "Service".
 
 Every subcommand accepts `-h`/`--help` and prints its own usage instead of the

@@ -181,6 +181,9 @@ tokenpulse reprice
 # Full rebuild from scratch
 tokenpulse --rebuild-all
 
+# Inspect un-normalized raw model routing for a date (defaults to today)
+tokenpulse --raw --date 2026-11-20
+
 # Debug mode: per-parser parse/ingest timings and Antigravity normalization
 # counts. The TUI and `serve` write them to the rotating log; report output
 # (--json / --no-tui / --csv) prints them to stderr. TOKENPULSE_DEBUG=1 turns
@@ -214,7 +217,9 @@ tokenpulse config set quota_display_mode=used
 # startup; OS light/dark switches are picked up on refresh.
 tokenpulse config set theme=dark
 
-# Background refresh interval in minutes (0, 1, 2, 5, 10, 15); 0 stops serve polling, open TUI/Web clients refresh every 5 minutes, and manual refreshes keep their 60-second cooldown
+# Background refresh interval in minutes (0, 1, 2, 5, 10, 15).
+# 0 disables background polling on `serve`, while open TUI/Web clients refresh
+# every 5 minutes (deduplicated on the server). Manual refreshes keep a 60s cooldown.
 tokenpulse config set auto_refresh_interval=15
 
 # Show empty providers in the dashboard
@@ -225,6 +230,11 @@ tokenpulse config set account_display=plan
 
 # Enable / disable quota refresh (default: false)
 tokenpulse config set refresh_quota=true
+
+# Session Keeper master switch (default: false) and Antigravity weekly target scope
+# ("gemini_flash" for primary group only, or "all" for every reported quota group)
+tokenpulse config set keeper_engine=true
+tokenpulse config set keeper_antigravity_groups=all
 
 # Quota recovery alerts:
 #   off       nothing at all
@@ -272,8 +282,8 @@ The Keeper tab shows the newest 20 runs; full history stays in `tokenpulse.db`.
 | Claude Code | `~/.claude/projects/` / `~/.claude/transcripts/` | ✅ |
 | Codex | `~/.codex/sessions/` | ✅ |
 | OpenCode | `${XDG_DATA_HOME:-~/.local/share}/opencode/` (1.x/2.x or `OPENCODE_DB`) | ✅ (OpenCode Go) |
-| Antigravity | Language Server (GUI/CLI), local conversation databases | ✅ |
-| GitHub Copilot | `~/.local/share/github-copilot/events.jsonl` | — |
+| Antigravity | Local conversation databases (`~/.gemini/antigravity*/conversations`) & Language Server | ✅ |
+| GitHub Copilot | `~/.local/share/github-copilot/` & `~/.copilot/session-state/` | — |
 | Gemini CLI | `~/.gemini/tmp/` | — |
 | PI | `~/.pi/agent/sessions/` | — |
 
@@ -301,24 +311,28 @@ All local state lives under `~/.local/share/tokenpulse/` (mode `0700`):
 ```text
 ~/.local/share/tokenpulse/
 ├── config.toml        # user configuration
-├── keeper_state.json  # Keeper last-fired bookkeeping
-├── usage.db           # SQLite usage ledger + price periods
-├── tokenpulse.db      # quota cache + quota/Keeper observation history
+├── keeper_state.json  # Keeper trigger & retry bookkeeping
+├── usage.db           # SQLite usage ledger, daily rollups, cursors & price periods
+├── tokenpulse.db      # quota cache, observation/Keeper history & compacted summaries
 ├── pricing-cache.json # cached model pricing catalog
 ├── antigravity-cache/ # raw Antigravity session cache and learned aliases
 ├── remote.json        # remote token and hashed phone sessions
-├── serve.sock         # local control socket while serve runs
-├── vapid.json         # Web Push key pair
-└── log/               # rotating diagnostics log
+├── runtime.lock       # single-writer runtime flock
+├── serve.sock         # local control socket while a runtime is active
+├── serve.url          # last resolved pairing base URL
+├── vapid.json         # Web Push key pair and subscriptions
+└── log/               # daily rotating diagnostics logs (14-day retention)
 ```
 
 Set `TOKENPULSE_DATA_DIR` to move this directory, or `TOKENPULSE_CONFIG_PATH` to
 override only `config.toml`. `TOKENPULSE_ENV=test` marks a test run and requires
 `TOKENPULSE_DATA_DIR`.
 
-`tokenpulse.db` keeps an append-only history of every quota poll and Keeper run
-with no automatic retention limit — delete old rows yourself if it grows too
-large.
+`tokenpulse.db` compacts aged history automatically once per day: raw quota
+observations, credit observations, and fetch failures older than 30 days roll up
+into daily summaries, and raw Keeper executions older than 90 days roll up into
+monthly per-agent summaries. Daemon logs under `log/` rotate daily and prune
+files older than 14 days.
 
 ## Build from Source
 
@@ -337,36 +351,15 @@ Node and embeds a placeholder page at `/`:
 go install github.com/fangwangme/tokenpulse@latest
 ```
 
-### Development & Project Layout
+### Development Checks
 
 ```bash
 gofmt -w .
 go vet ./...
-go test ./...
+go test -race ./...
 
 # Web app (embedded into the Go binary from web/dist)
-cd web && npm ci && npm run build
+cd web && npm ci && npm run typecheck && npm test && npm run build
 ```
 
-```text
-tokenpulse/
-├── main.go                  # CLI entrypoint
-├── internal/
-│   ├── cli/                 # commands and output
-│   ├── config/              # config.toml model and persistence
-│   ├── keeper/              # scheduled agent pings
-│   ├── pricing/             # catalog, price periods, reprice
-│   ├── quota/               # read-only quota fetchers and cache
-│   ├── remote/              # serve, auth, API, Tailscale, push, local client
-│   ├── report/              # shared usage report queries
-│   ├── scan/                # refresh orchestration
-│   ├── service/             # systemd/launchd install
-│   ├── tui/                 # Bubble Tea dashboard
-│   └── usage/               # session parsers and SQLite store
-├── web/                     # Solid + TypeScript + Vite phone app
-├── testdata/parity/         # synthetic parser and quota fixtures + goldens
-└── docs/
-    ├── USAGE.md             # this guide
-    ├── specs/               # binding behavior
-    └── DESIGN.md            # design notes
-```
+For the repository layout and package architecture, see [`DESIGN.md`](DESIGN.md).

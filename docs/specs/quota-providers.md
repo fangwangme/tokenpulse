@@ -53,8 +53,9 @@ reported (default `USD`), shown even at 0.
 
 ## Codex
 
-`GET https://chatgpt.com/backend-api/wham/usage` with the access token, 20-second
-timeout; then `GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits`.
+`GET https://chatgpt.com/backend-api/wham/usage` and
+`GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits` in parallel
+with the access token, 20-second timeout.
 
 `rate_limit.primary_window` and `secondary_window` map only when present.
 `used_percent` accepts a number or a numeric string. The label follows
@@ -125,8 +126,8 @@ also appends one `quota_observations` row per window, one
 `quota_credit_observations` row for credits and one `quota_fetch_failures` row
 per failure. Observation rows keep `provider`, `observed_at`, `fetched_at`,
 `plan`, `account`, `window_label`, `model_family`, `used_percent`, `resets_at`
-and `period_duration_ms`. The schema version is 2; `model_family` is added to an
-older table.
+and `period_duration_ms`. The schema version is 3 (version 2 added
+`model_family`; version 3 adds the compaction summary tables and `cache_state`).
 
 Reads that are not a refresh use the unexpired cache and never call a provider.
 A failed fetch keeps the previous snapshot next to the new error, does not

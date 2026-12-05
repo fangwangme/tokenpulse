@@ -174,9 +174,12 @@ On Overview, Models and Daily:
   is not yet loaded). A manual `r` refresh reloads the full Activity window.
   `quota_updated` and a config change reload Quota, `keeper_updated` reloads
   Keeper, `settings_updated` reloads the config.
-- `r` refreshes usage and quota; when `serve` runs it asks `serve` instead
-  (`remote.md`). `quota_recovered` shows the 0.6.16 recovery toast and border
-  pulse.
+- `r` refreshes usage and quota (60-second cooldown); when
+  `display.auto_refresh_secs = 0`, the open TUI also calls `AutoRefresh` every
+  5 minutes without showing throttle banners (`remote.md`). The first status
+  seeds the timer from the daemon's `scannedAt`, so an old cache refreshes at
+  once instead of after 5 minutes. `quota_recovered` shows the recovery toast
+  and border pulse.
 
 ## Formats
 

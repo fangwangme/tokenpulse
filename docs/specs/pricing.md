@@ -92,10 +92,11 @@ Each model is priced from the first stage that has an exact entry:
 ## Price periods
 
 Prices are stored as periods: `model_price_periods (model, effective_from,
-effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate, tier,
-source)`, rates in USD per million tokens, `tier` and `source` nullable, next to
-`model_releases (model, release_date)`. Only the catalog sync and `reprice`
-write periods; looking up a price never writes one.
+effective_to, input_rate, output_rate, cache_read_rate, cache_write_rate,
+cache_read_set, cache_write_set, tier, source)`, rates in USD per million
+tokens, `tier` and `source` nullable, next to `model_releases (model,
+release_date)`. Only the catalog sync and `reprice` write periods; looking up a
+price never writes one.
 
 - A model without a period gets its selected price from `0000-01-01`, open
   ended, so it also covers earlier unpriced messages.

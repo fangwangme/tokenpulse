@@ -71,5 +71,7 @@ in the default order. The setting only changes display order.
 ## Keeper state
 
 `keeper_state.json` next to the config holds `daily_triggered`
-(agent → `YYYY-MM-DD`), `weekly_triggered` (target key → RFC3339) and
-`weekly_failed` (target keys). A missing or corrupt file reads as empty state.
+(agent → `YYYY-MM-DD`), `daily_retry_after` (agent → RFC3339),
+`daily_retry_count` (agent → integer), `weekly_triggered`
+(target key → RFC3339), and `weekly_failed` (target keys). A missing or corrupt
+file reads as empty state.

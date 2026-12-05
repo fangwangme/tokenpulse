@@ -10,27 +10,20 @@ that file and link to it from elsewhere rather than copying content.
 | --- | --- | --- |
 | [`../README.md`](../README.md) | Users | Install, quick start, and feature highlights. Keep it short; link here for depth. |
 | [`USAGE.md`](USAGE.md) | Users | CLI flags & exports, TUI keybindings, `config set` options, Session Keeper, Tailscale/LAN/service setup, local storage, and building from source. |
-| [`DESIGN.md`](DESIGN.md) | Contributors | Architecture overview: scope, principles, package layout, data flow. |
-| [`modules/quota.md`](modules/quota.md) | Contributors | Per-provider quota fetching: endpoints, auth, response→`RateWindow` mapping. |
-| [`modules/usage.md`](modules/usage.md) | Contributors | Usage parsing/ingest pipeline, providers, store schema, CLI/TUI output. |
-| [`modules/pricing.md`](modules/pricing.md) | Contributors | Pricing catalog, lazy refresh, daily snapshots, cost derivation. |
-| [`modules/tui.md`](modules/tui.md) | Contributors | TUI tabs, key bindings, settings, rendering widgets. |
-| [`specs/remote.md`](specs/remote.md) | Contributors | Remote mode: `serve`, pairing, API/WS, Tailscale, Web Push, and phone PWA. |
-| [`specs/`](specs/) | Contributors | Product/feature specs (named by feature, no dates). See `specs/README.md`. |
-| [`model-pricing-mapping.md`](model-pricing-mapping.md) | Contributors | Retired pointer to `specs/pricing.md`. |
-| [`RELEASING.md`](RELEASING.md) | Maintainers | The release runbook: versioning, writing the release note, tagging, and what CI publishes to GitHub and npm. |
-| [`archive/`](archive/) | — | Historical/superseded plans; not maintained. |
+| [`DESIGN.md`](DESIGN.md) | Contributors | Architecture overview: package layout, runtime ownership, data flow, and adding sources. |
+| [`modules/quota.md`](modules/quota.md) | Contributors | Code map for `internal/quota`: fetchers, snapshot normalization, cache, and history compaction. |
+| [`modules/usage.md`](modules/usage.md) | Contributors | Code map for `internal/usage` and `internal/scan`: parser pipeline, cursors, and ledger schema. |
+| [`modules/pricing.md`](modules/pricing.md) | Contributors | Code map for `internal/pricing`: catalog selection, price periods, and `reprice`. |
+| [`modules/tui.md`](modules/tui.md) | Contributors | Code map for `internal/tui`: files, tabs, `runtime.Client` boundary, and keys. |
+| [`specs/`](specs/) | Contributors | Binding feature and protocol specs (named by feature, no dates). See [`specs/README.md`](specs/README.md). |
+| [`RELEASING.md`](RELEASING.md) | Maintainers | Release runbook: versioning, changelog, tagging, and GitHub/npm publishing. |
+| [`archive/`](archive/) | — | Historical plans; not maintained. |
 
 ## Where things live (to prevent duplication)
 
-- **Key bindings, tab behaviour, settings** → `modules/tui.md` only.
-- **Quota window labels / durations / per-provider endpoints** → `modules/quota.md` only.
-- **Config keys and defaults** → described where they are consumed
-  (`modules/tui.md` for the settings tab and the Keeper tab, `modules/usage.md`/
-  `modules/quota.md` for behaviour); the authoritative lists are the
-  `DisplayConfig` and `KeeperConfig` structs.
-- **Observation history schema** (`quota_observations`, `keeper_executions`, …)
-  → `modules/quota.md` only.
-- **Release/packaging steps** → `RELEASING.md` only.
-- **Working notes, dated decisions, plans** → `.agents/notes/` and
-  `.agents/plans/` (not committed to `docs/`).
+- **User-facing usage, CLI examples, TUI keybindings, and local storage** → [`USAGE.md`](USAGE.md).
+- **Architecture and package layout** → [`DESIGN.md`](DESIGN.md) (do not duplicate package trees in other docs).
+- **Binding behavior** (CLI contracts, config schema, pricing, quota providers, reports, TUI pages, remote API/PWA, Keeper, notifications) → [`specs/`](specs/).
+- **Code navigation summaries** → [`modules/`](modules/) (link back to `specs/` rather than restating rules).
+- **Release and packaging steps** → [`RELEASING.md`](RELEASING.md).
+- **Working notes, dated decisions, and plans** → `.agents/notes/` and `.agents/plans/` (not committed to `docs/`).

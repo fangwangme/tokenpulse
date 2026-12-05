@@ -24,7 +24,9 @@ Keeper. The TUI stays a full client of the same data.
   initial warm/startup; open foreground clients (TUI, and mobile web only while
   `document.visibilityState === "visible"`) request a refresh every 5 minutes,
   deduplicated on the server by the last refresh timestamp so multiple open
-  clients trigger at most one scan/fetch per 5-minute window. On start `serve`
+  clients trigger at most one scan/fetch per 5-minute window; the phone also
+  records its last automatic attempt so an empty quota snapshot cannot retry
+  on every poll. On start `serve`
   opens the local Unix socket and warms its usage and quota caches from disk
   immediately without blocking on Tailscale CLI probes. Scans and fetches never
   run on HTTP read paths; `/api/usage*` and `/api/quota` read only the cache.
@@ -97,7 +99,7 @@ conflicting in-flight action, 429 rate limited.
 | POST | `/api/pair` | body `{ token }`: exchanges the remote token for a session cookie (Authentication); the only unauthenticated API call |
 | GET | `/api/state` | `version`, `scannedAt`, quota `fetchedAt`, `pricesAvailable`, enabled `agents`, `settings` (the phone-editable values), `keeperEngine` (boolean: the Keeper master switch), optional `configError` (when `config.toml` on disk fails to parse) and per-source `scanErrors` |
 | GET | `/api/status` | `running`, `scannedAt`, `fetchedAt`, `managedBy`, `webUrl`, `webError`; answers immediately without waiting for a scan |
-| GET | `/api/usage?preset=&from=&to=&agents=` | the report of `usage-report.md` |
+| GET | `/api/usage?preset=&from=&to=&agents=&daysOnly=` | the report of `usage-report.md` (`daysOnly=1` omits models and comparison) |
 | GET | `/api/usage/day?date=&agents=` | the day detail |
 | GET | `/api/usage/model?model=&from=&to=&agents=` | the model detail (date span bounded per `usage-report.md`) |
 | GET | `/api/quota` | `{ providers: [{ provider, enabled, snapshot, error: { message, at } \| null }], fetchedAt }`, ordered and shaped per `quota.md` with `account` stripped according to `display.account_display`; always the cache, never a provider call |
@@ -353,8 +355,7 @@ server lists as enabled.
   spinner.
 - Light, dark and system themes, chosen on the phone and stored in the
   browser. Chinese and English, following the browser language.
-- A web app manifest and icons make it installable; the service worker handles
-  push only and caches no API data.
+- A web app manifest and icons make it installable.
 
 ## Manual lifecycle
 
