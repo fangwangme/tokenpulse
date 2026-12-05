@@ -67,6 +67,26 @@ INSERT INTO usage_messages VALUES
 	return nil
 }
 
+func TestEnsureSchemaPreparesReadOnlyReports(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	oldUsageDB(t, path)
+	if err := EnsureSchema(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := NewReadOnlyStore(path).Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var sessions int
+	if err := db.QueryRow("SELECT COUNT(*) FROM daily_session_usage").Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions == 0 {
+		t.Fatal("daily_session_usage was not rebuilt")
+	}
+}
+
 // Protects go-rewrite.md "Existing data": the first open backs up a 0.6.x
 // ledger, keeps every row and cost, adds unpriced, and leaves an existing cost
 // above zero untouched.

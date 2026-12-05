@@ -36,6 +36,13 @@ func canonicalSourceName(source string) string {
 const refreshSlackDays = 1
 const fallbackLookbackDays = 2
 
+// PriceCacheSetMigrationKey marks stored price periods whose cache-rate set
+// flags still need a one-time backfill from the pricing cache.
+const PriceCacheSetMigrationKey = "price_cache_set_migration"
+
+// ErrSchemaOutdated is returned instead of a raw SQLite missing-table error.
+var ErrSchemaOutdated = errors.New("usage database schema is outdated; run `tokenpulse` once without --no-scan or restart serve to finish the migration")
+
 // CostFunc returns a message's price under the current catalog. priced=false
 // means no period covers the model and date, so the message is unpriced.
 type CostFunc func(canonicalModel, providerID, date string, tokens provider.TokenBreakdown) (cost float64, priced bool)
@@ -52,6 +59,28 @@ func NewStore(path string) *Store { return &Store{Path: path} }
 // changes, so a report never waits behind a running scan.
 func NewReadOnlyStore(path string) *Store { return &Store{Path: path, readOnly: true} }
 
+// EnsureSchema applies the current ledger schema to an existing database.
+func EnsureSchema(path string) error {
+	db, err := NewStore(path).Open()
+	if err != nil {
+		return err
+	}
+	return db.Close()
+}
+
+// CheckReportSchema rejects a ledger that predates the report tables.
+func CheckReportSchema(db *sql.DB) error {
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
+        ('usage_messages', 'daily_model_usage', 'daily_session_usage', 'app_state')`).Scan(&count); err != nil {
+		return err
+	}
+	if count != 4 {
+		return ErrSchemaOutdated
+	}
+	return nil
+}
+
 var schemaMu sync.Mutex
 var schemaDone = map[string]bool{}
 
@@ -62,6 +91,10 @@ func (s *Store) Open() (*sql.DB, error) {
 			return nil, err
 		}
 		db.SetMaxOpenConns(1)
+		if err := CheckReportSchema(db); err != nil {
+			db.Close()
+			return nil, err
+		}
 		return db, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o755); err != nil {
@@ -908,13 +941,22 @@ func ensureUsageSchema(db *sql.DB, path string) error {
 			return err
 		}
 	}
+	cacheSetColumnsAdded := false
 	if !columnPresent(db, "model_price_periods", "cache_read_set") {
 		if _, err := db.Exec("ALTER TABLE model_price_periods ADD COLUMN cache_read_set INTEGER NOT NULL DEFAULT 0;"); err != nil {
 			return err
 		}
+		cacheSetColumnsAdded = true
 	}
 	if !columnPresent(db, "model_price_periods", "cache_write_set") {
 		if _, err := db.Exec("ALTER TABLE model_price_periods ADD COLUMN cache_write_set INTEGER NOT NULL DEFAULT 0;"); err != nil {
+			return err
+		}
+		cacheSetColumnsAdded = true
+	}
+	if cacheSetColumnsAdded {
+		if _, err := db.Exec(`INSERT INTO app_state (key, value) VALUES (?1, 'pending')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`, PriceCacheSetMigrationKey); err != nil {
 			return err
 		}
 	}

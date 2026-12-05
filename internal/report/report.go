@@ -156,6 +156,10 @@ func (s *Service) open() (*sql.DB, error) {
 		db, err := sql.Open("sqlite", "file:"+s.DBPath+"?mode=ro&_pragma=busy_timeout(5000)")
 		if err == nil {
 			db.SetMaxOpenConns(4)
+			if schemaErr := usage.CheckReportSchema(db); schemaErr != nil {
+				db.Close()
+				db, err = nil, schemaErr
+			}
 		}
 		s.dbMu.Lock()
 		s.db, s.dbErr = db, err

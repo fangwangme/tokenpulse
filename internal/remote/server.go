@@ -32,6 +32,7 @@ import (
 	"github.com/fangwangme/tokenpulse/internal/report"
 	rt "github.com/fangwangme/tokenpulse/internal/runtime"
 	"github.com/fangwangme/tokenpulse/internal/scan"
+	"github.com/fangwangme/tokenpulse/internal/usage"
 	"github.com/fangwangme/tokenpulse/internal/version"
 	"github.com/fangwangme/tokenpulse/web"
 )
@@ -157,6 +158,9 @@ func (s *Server) Run() error {
 		return err
 	}
 	defer lock.Release()
+	if err := usage.EnsureSchema(filepath.Join(s.DataDir, "usage.db")); err != nil {
+		return err
+	}
 
 	socketPath, err := SocketPath(s.DataDir)
 	if err != nil {

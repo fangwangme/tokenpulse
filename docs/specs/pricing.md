@@ -108,6 +108,11 @@ price never writes one.
 - Every period change recomputes `cost_usd` and `unpriced` of the messages it
   covers from the period's start, including messages ingested today. Earlier
   days keep their historical period.
+- A one-time upgrade backfills `cache_read_set` / `cache_write_set` on periods
+  created before those columns existed, using the cached catalog. A flag is set
+  only when the stored rate equals the catalog rate, so an unset rate keeps the
+  fallback; the affected models' full history is recomputed before the pending
+  marker clears.
 - After each catalog load that changes entries (or when `model_price_periods`
   is empty), periods and releases are synced before the scan prices new
   messages; the dirty flag is cleared only after `SyncPeriods` commits. Only

@@ -477,6 +477,9 @@ func (s *Service) Sync(db *sql.DB) error {
 	if !available {
 		return nil
 	}
+	if err := s.migrateCacheSetFlags(db); err != nil {
+		return err
+	}
 	var count int
 	_ = db.QueryRow("SELECT COUNT(*) FROM model_price_periods").Scan(&count)
 	firstSync := count == 0
@@ -514,6 +517,101 @@ func (s *Service) Sync(db *sql.DB) error {
 	s.pendingRecompute = nil
 	s.mu.Unlock()
 	return nil
+}
+
+// migrateCacheSetFlags backfills cache-rate set flags on periods created before
+// the flags existed, then recomputes every affected model. A period is only
+// changed when the catalog confirms the stored rate is explicit; otherwise the
+// historical "rate unset" fallback is preserved.
+func (s *Service) migrateCacheSetFlags(db *sql.DB) error {
+	s.mu.Lock()
+	catalog := make(map[string]Price, len(s.Catalog))
+	for model, price := range s.Catalog {
+		catalog[model] = price
+	}
+	s.mu.Unlock()
+
+	var pending int
+	if err := db.QueryRow("SELECT COUNT(*) FROM app_state WHERE key = ?1", usage.PriceCacheSetMigrationKey).Scan(&pending); err != nil {
+		return err
+	}
+	changes, err := cacheSetChanges(db, catalog)
+	if err != nil {
+		return err
+	}
+	if pending == 0 && len(changes) == 0 {
+		return nil
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	changes, err = cacheSetChanges(tx, catalog)
+	if err != nil {
+		return err
+	}
+	if len(changes) > 0 {
+		if _, err := tx.Exec(`INSERT INTO app_state (key, value) VALUES (?1, 'pending')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`, usage.PriceCacheSetMigrationKey); err != nil {
+			return err
+		}
+		affected := map[string]bool{}
+		for _, change := range changes {
+			if _, err := tx.Exec(`UPDATE model_price_periods SET
+                cache_read_set = MAX(cache_read_set, ?1),
+                cache_write_set = MAX(cache_write_set, ?2)
+                WHERE model = ?3 AND effective_from = ?4`,
+				boolInt(change.read), boolInt(change.write), change.model, change.from); err != nil {
+				return err
+			}
+			affected[change.model] = true
+		}
+		for model := range affected {
+			if err := recomputeModelCostsTx(tx, model); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM app_state WHERE key = ?1", usage.PriceCacheSetMigrationKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type cacheSetChange struct {
+	model, from string
+	read, write bool
+}
+
+func cacheSetChanges(q periodQuerier, catalog map[string]Price) ([]cacheSetChange, error) {
+	rows, err := q.Query(`SELECT model, effective_from, cache_read_rate, cache_read_set,
+        cache_write_rate, cache_write_set FROM model_price_periods
+        WHERE cache_read_set = 0 OR cache_write_set = 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var changes []cacheSetChange
+	for rows.Next() {
+		var model, from string
+		var readRate, writeRate float64
+		var readSet, writeSet int
+		if err := rows.Scan(&model, &from, &readRate, &readSet, &writeRate, &writeSet); err != nil {
+			return nil, err
+		}
+		price, ok := catalog[model]
+		if !ok {
+			continue
+		}
+		read := readSet == 0 && price.CacheReadSet && readRate == price.CacheRead
+		write := writeSet == 0 && price.CacheWriteSet && writeRate == price.CacheWrite
+		if read || write {
+			changes = append(changes, cacheSetChange{model: model, from: from, read: read, write: write})
+		}
+	}
+	return changes, rows.Err()
 }
 
 func (s *Service) loadCache() {
@@ -674,9 +772,17 @@ type Period struct {
 	Source        string
 }
 
+type periodQuerier interface {
+	Query(string, ...any) (*sql.Rows, error)
+}
+
 // Periods returns every stored period.
 func LoadPeriods(db *sql.DB) ([]Period, error) {
-	rows, err := db.Query(`SELECT model, effective_from, COALESCE(effective_to, ''), input_rate, output_rate,
+	return loadPeriods(db)
+}
+
+func loadPeriods(q periodQuerier) ([]Period, error) {
+	rows, err := q.Query(`SELECT model, effective_from, COALESCE(effective_to, ''), input_rate, output_rate,
         cache_read_rate, cache_write_rate, cache_read_set, cache_write_set, COALESCE(tier, ''), COALESCE(source, '')
         FROM model_price_periods ORDER BY model, effective_from`)
 	if err != nil {
@@ -956,7 +1062,19 @@ func coveringPeriod(periods []Period, date string) (Period, bool) {
 // periods now covering it. A cost that is already the same value is left byte
 // for byte.
 func recomputeModelCosts(db *sql.DB, model string) error {
-	periods, err := LoadPeriods(db)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := recomputeModelCostsTx(tx, model); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recomputeModelCostsTx(tx *sql.Tx, model string) error {
+	periods, err := loadPeriods(tx)
 	if err != nil {
 		return err
 	}
@@ -966,7 +1084,7 @@ func recomputeModelCosts(db *sql.DB, model string) error {
 			modelPeriods = append(modelPeriods, period)
 		}
 	}
-	rows, err := db.Query(`SELECT rowid, date, input_tokens, output_tokens, cache_read_tokens,
+	rows, err := tx.Query(`SELECT rowid, date, input_tokens, output_tokens, cache_read_tokens,
         cache_write_tokens, reasoning_tokens, cost_usd, unpriced FROM usage_messages WHERE canonical_model_id = ?1`, model)
 	if err != nil {
 		return err
@@ -993,11 +1111,6 @@ func recomputeModelCosts(db *sql.DB, model string) error {
 	if len(all) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	dates := map[string]bool{}
 	for _, r := range all {
 		period, ok := coveringPeriod(modelPeriods, r.date)
@@ -1019,7 +1132,7 @@ func recomputeModelCosts(db *sql.DB, model string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // Fingerprint hashes every selected rate vector, tier and source.

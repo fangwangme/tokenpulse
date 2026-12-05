@@ -9,6 +9,7 @@ import (
 
 	"github.com/fangwangme/tokenpulse/internal/remote"
 	rt "github.com/fangwangme/tokenpulse/internal/runtime"
+	"github.com/fangwangme/tokenpulse/internal/usage"
 )
 
 // attachClient connects to an existing serve daemon when runtime.lock is held,
@@ -29,6 +30,13 @@ func attachClient(opts Options) (rt.Client, error) {
 }
 
 func newInProcess(opts Options, lock *rt.Lock, initialRefresh, autoRefresh bool) (rt.Client, error) {
+	usagePath := filepath.Join(opts.DataDir, "usage.db")
+	if _, err := os.Stat(usagePath); err == nil {
+		if err := usage.EnsureSchema(usagePath); err != nil {
+			_ = lock.Release()
+			return nil, err
+		}
+	}
 	var logger *log.Logger
 	if opts.Debug && opts.Scanner != nil {
 		logDir := filepath.Join(opts.DataDir, "log")

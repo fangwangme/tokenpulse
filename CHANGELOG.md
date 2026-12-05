@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI**: `--csv daily` emits one row per date and source, `--raw` refreshes the ledger unless `--no-scan`, `--csv` conflicts with `--json`, and `--date` requires `--raw`.
 
 ### Fixed
-- **Pricing**: published zero cache rates stay zero, `o1`/`o3`/`o4` resolve to official OpenAI prices, catalog refreshes no longer block readers, failed model recomputations survive a later sync, and a coalesced forced load returns the in-flight fetch error when no catalog is available.
+- **Pricing**: published zero cache rates stay zero, a one-time upgrade backfills cache-rate set flags on old periods and recomputes every affected model's history, `o1`/`o3`/`o4` resolve to official OpenAI prices, catalog refreshes no longer block readers, failed model recomputations survive a later sync, and a coalesced forced load returns the in-flight fetch error when no catalog is available.
+- **Cached reports**: `--no-scan`, the attached TUI and `serve` upgrade the ledger schema before opening a read-only handle, so an old ledger without `daily_session_usage` no longer fails with a missing-table SQL error.
 - **Parsers**: OpenCode scan errors and missing timestamps no longer produce synthetic rows, Codex keeps total-only compacted steps, Pi missing timestamps stay stable, Gemini ignores empty session ids and zero-token rows, and Copilot keys no longer collide.
 - **Incremental scanning**: parser cursors are committed only after the ledger ingestion succeeds, so a transient database failure is retried on the next scan instead of treating the files as unchanged; a zero refresh start no longer falls back to 1969.
 - **Report cache**: a report computed during a concurrent `Clear` can no longer repopulate stale data, metadata is generation-guarded, and the read handle is synchronized with shutdown.

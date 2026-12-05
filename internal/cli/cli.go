@@ -317,13 +317,17 @@ func runUsageReport(since, refreshDays, csvFormat string, refreshPricing, rebuil
 		}
 	}
 	if !scanNeeded {
-		if _, err := os.Stat(filepath.Join(dataDir, "usage.db")); err != nil {
+		usagePath := filepath.Join(dataDir, "usage.db")
+		if _, err := os.Stat(usagePath); err != nil {
 			return errors.New("no cached usage yet; run tokenpulse once without --no-scan")
+		}
+		if err := migrateUsageSchema(dataDir); err != nil {
+			return err
 		}
 		// Read the shared ledger without schema or journal writes so a scan
 		// in another process cannot block this command.
-		scanner.Store = usage.NewReadOnlyStore(filepath.Join(dataDir, "usage.db"))
-		scanner.Report = report.NewService(filepath.Join(dataDir, "usage.db"))
+		scanner.Store = usage.NewReadOnlyStore(usagePath)
+		scanner.Report = report.NewService(usagePath)
 	}
 	store := scanner.Store
 	messageCount, sessionCount, err := store.LoadSummaryCounts(outputSince, nil, scan.ProvidersFromConfig(cfg))
@@ -732,6 +736,13 @@ func runRaw(date string, jsonOut, noScan bool) error {
 			}
 		}
 	}
+	usagePath := filepath.Join(dataDir, "usage.db")
+	if _, err := os.Stat(usagePath); err != nil {
+		return errors.New("no cached usage yet; run tokenpulse once without --no-scan")
+	}
+	if err := migrateUsageSchema(dataDir); err != nil {
+		return err
+	}
 	store := scanStore(dataDir)
 	rows, err := store.LoadRawModelsForDate(target.Format("2006-01-02"))
 	if err != nil {
@@ -900,6 +911,18 @@ func printReprice(result pricing.RepriceReport, jsonOut bool) error {
 		fmt.Printf("Applied. Backup: %s\n", result.Backup)
 	}
 	return nil
+}
+
+func migrateUsageSchema(dataDir string) error {
+	lock, err := rt.AcquireLock(dataDir)
+	if errors.Is(err, rt.ErrLocked) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return usage.EnsureSchema(filepath.Join(dataDir, "usage.db"))
 }
 
 func scanStore(dataDir string) *usage.Store {

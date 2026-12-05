@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/csv"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,6 +65,52 @@ func TestAcceptanceCSVAndJSONConflict(t *testing.T) {
 	err := run([]string{"--no-scan", "--csv", "daily", "--json"})
 	if err == nil {
 		t.Fatal("expected error when --csv and --json are both supplied, got nil")
+	}
+}
+
+func TestAcceptanceNoScanMigratesOldSchema(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TOKENPULSE_ENV", "test")
+	t.Setenv("TOKENPULSE_DATA_DIR", dir)
+	cfgPath := filepath.Join(dir, "config.toml")
+	t.Setenv("TOKENPULSE_CONFIG_PATH", cfgPath)
+	cfg := config.Default()
+	if err := config.NewWithPath(cfgPath).Save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	seed := filepath.Join(dir, "seed.db")
+	store := usage.NewStore(seed)
+	now := time.Now()
+	if _, err := store.IngestMessages([]provider.UnifiedMessage{
+		provider.NewMessage("claude", "claude-sonnet-4-5", "anthropic", "s1", "k1",
+			now.UnixMilli(), provider.TokenBreakdown{Input: 100, Output: 50}),
+	}, func(string, string, string, provider.TokenBreakdown) (float64, bool) {
+		return 0.1, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("DROP TABLE daily_session_usage"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	content, err := os.ReadFile(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "usage.db"), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := run([]string{"--no-scan", "--no-tui"}); err != nil {
+		t.Fatalf("--no-scan on an old schema: %v", err)
 	}
 }
 
