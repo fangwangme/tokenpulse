@@ -720,12 +720,6 @@ func (e *Engine) UpdateConfig(cfg config.KeeperConfig) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) InFlight(key string) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.pings[key]
-}
-
 // InFlightAgent reports whether the agent or one of its quota groups is running.
 func (e *Engine) InFlightAgent(agent string) bool {
 	e.mu.Lock()

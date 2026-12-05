@@ -68,11 +68,6 @@ func Summarize(events []Recovery) string {
 	}
 }
 
-// PlayAlertSound plays the configured alert sound.
-func PlayAlertSound(sound string) {
-	playAlertSound(sound, os.Stdout, true)
-}
-
 // PlayAlertSoundQuiet plays a sound without writing to stdout.
 func PlayAlertSoundQuiet(sound string) {
 	playAlertSound(sound, io.Discard, false)
@@ -116,11 +111,6 @@ func resolveSoundPath(sound string) string {
 		return ""
 	}
 	return path
-}
-
-// SendTerminalNotification rings the terminal bell and emits OSC 9.
-func SendTerminalNotification(message string) {
-	sendTerminalNotification(os.Stdout, message, true)
 }
 
 func sendTerminalNotification(out io.Writer, message string, bell bool) {

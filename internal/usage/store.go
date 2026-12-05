@@ -18,7 +18,11 @@ import (
 	"github.com/fangwangme/tokenpulse/internal/provider"
 )
 
-const canonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
+// CanonicalSourceSQL maps the runtime Antigravity source names to antigravity.
+const CanonicalSourceSQL = "CASE WHEN source IN ('antigravity-cli', 'antigravity-desktop', 'antigravity-ide') THEN 'antigravity' ELSE source END"
+
+// CanonicalSourceRankSQL sorts a canonical antigravity row before its legacy variants.
+const CanonicalSourceRankSQL = "CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END"
 
 func canonicalSourceName(source string) string {
 	switch source {
@@ -827,7 +831,7 @@ const dedupedDaySQL = `WITH filtered AS (
         SELECT date, %s AS source, session_id, message_key, provider_id, canonical_model_id,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
             total_tokens, cost_usd, rowid AS source_rowid,
-            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
+            %s AS source_rank
         FROM usage_messages WHERE date = ?1
     ), ranked AS (
         SELECT filtered.*, ROW_NUMBER() OVER (
@@ -848,7 +852,7 @@ func RebuildDaily(tx *sql.Tx, date string, now int64) error {
 	if _, err := tx.Exec("DELETE FROM daily_session_usage WHERE date = ?1", date); err != nil {
 		return err
 	}
-	deduped := fmt.Sprintf(dedupedDaySQL, canonicalSourceSQL)
+	deduped := fmt.Sprintf(dedupedDaySQL, CanonicalSourceSQL, CanonicalSourceRankSQL)
 	if _, err := tx.Exec(`INSERT INTO daily_model_usage (
         date, source, provider_id, model_id,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -1229,12 +1233,12 @@ func (s *Store) LoadDailyRows(from *time.Time, to *time.Time, sources []string) 
 		return nil, err
 	}
 	defer db.Close()
-	sqlText := "SELECT date, " + canonicalSourceSQL + " AS source, SUM(input_tokens), SUM(output_tokens), " +
+	sqlText := "SELECT date, " + CanonicalSourceSQL + " AS source, SUM(input_tokens), SUM(output_tokens), " +
 		"SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(total_tokens), SUM(cost_usd), " +
 		"SUM(message_count) FROM daily_model_usage WHERE 1=1"
 	args := []any{}
 	sqlText, args = appendRangeAndSources(sqlText, args, from, to, sources)
-	sqlText += " GROUP BY date, " + canonicalSourceSQL + " ORDER BY date ASC, SUM(cost_usd) DESC"
+	sqlText += " GROUP BY date, " + CanonicalSourceSQL + " ORDER BY date ASC, SUM(cost_usd) DESC"
 	rows, err := db.Query(sqlText, args...)
 	if err != nil {
 		return nil, err
@@ -1253,10 +1257,10 @@ func (s *Store) LoadDailyRows(from *time.Time, to *time.Time, sources []string) 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sessionQuery := "SELECT date, " + canonicalSourceSQL + " AS source, COUNT(DISTINCT session_id) FROM usage_messages WHERE 1=1"
+	sessionQuery := "SELECT date, " + CanonicalSourceSQL + " AS source, COUNT(DISTINCT session_id) FROM usage_messages WHERE 1=1"
 	sessionArgs := []any{}
 	sessionQuery, sessionArgs = appendRangeAndSources(sessionQuery, sessionArgs, from, to, sources)
-	sessionQuery += " GROUP BY date, " + canonicalSourceSQL
+	sessionQuery += " GROUP BY date, " + CanonicalSourceSQL
 	sessionRows, err := db.Query(sessionQuery, sessionArgs...)
 	if err != nil {
 		return nil, err
@@ -1326,11 +1330,11 @@ func (s *Store) LoadRawModelsForDate(date string) ([]RawModelRow, error) {
 	}
 	defer db.Close()
 	rows, err := db.Query(`WITH filtered AS (
-        SELECT rowid, `+canonicalSourceSQL+` AS canonical_source,
+        SELECT rowid, `+CanonicalSourceSQL+` AS canonical_source,
             COALESCE(NULLIF(served_model, ''), model_id) AS raw_model_id, model_id AS tier_model_id,
             canonical_model_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
             reasoning_tokens, total_tokens, cost_usd, session_id, message_key,
-            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
+            `+CanonicalSourceRankSQL+` AS source_rank
         FROM usage_messages WHERE date = ?1
     ), ranked AS (
         SELECT filtered.*, ROW_NUMBER() OVER (
@@ -1371,10 +1375,10 @@ func (s *Store) LoadSummaryCounts(from, to *time.Time, sources []string) (int, i
 	}
 	defer db.Close()
 	query := "SELECT COUNT(*), COUNT(DISTINCT source || '::' || session_id) FROM (" +
-		"SELECT date, " + canonicalSourceSQL + " AS source, session_id, message_key FROM usage_messages WHERE 1=1"
+		"SELECT date, " + CanonicalSourceSQL + " AS source, session_id, message_key FROM usage_messages WHERE 1=1"
 	args := []any{}
 	query, args = appendRangeAndSources(query, args, from, to, sources)
-	query += " GROUP BY date, " + canonicalSourceSQL + ", message_key)"
+	query += " GROUP BY date, " + CanonicalSourceSQL + ", message_key)"
 	var messages, sessions int
 	err = db.QueryRow(query, args...).Scan(&messages, &sessions)
 	return messages, sessions, err
@@ -1393,7 +1397,7 @@ func (s *Store) LoadDashboardDays(from, to *time.Time, sources []string) ([]Dail
 	dailyArgs := []any{}
 	dailyQuery, dailyArgs = appendRangeAndSources(dailyQuery, dailyArgs, from, to, sources)
 	dailyQuery += " GROUP BY date ORDER BY date ASC"
-	messageQuery := `SELECT date, COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+	messageQuery := `SELECT date, COUNT(DISTINCT ` + CanonicalSourceSQL + ` || '::' || session_id)
         FROM usage_messages WHERE 1=1`
 	messageArgs := []any{}
 	messageQuery, messageArgs = appendRangeAndSources(messageQuery, messageArgs, from, to, sources)
@@ -1447,7 +1451,7 @@ func (s *Store) LoadProviderSummaries(from, to *time.Time, sources []string) ([]
 	dailyArgs := []any{}
 	dailyQuery, dailyArgs = appendRangeAndSources(dailyQuery, dailyArgs, from, to, sources)
 	dailyQuery += " GROUP BY source"
-	messageQuery := `SELECT ` + canonicalSourceSQL + ` AS source, COUNT(DISTINCT session_id)
+	messageQuery := `SELECT ` + CanonicalSourceSQL + ` AS source, COUNT(DISTINCT session_id)
         FROM usage_messages WHERE 1=1`
 	messageArgs := []any{}
 	messageQuery, messageArgs = appendRangeAndSources(messageQuery, messageArgs, from, to, sources)
@@ -1515,8 +1519,8 @@ func (s *Store) LoadModelSummaries(from, to *time.Time, sources []string) ([]str
 	query := `WITH filtered AS (
         SELECT rowid, canonical_model_id, provider_id, session_id, cost_usd, total_tokens,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, client, message_key,
-            ` + canonicalSourceSQL + ` AS canonical_source,
-            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
+            ` + CanonicalSourceSQL + ` AS canonical_source,
+            ` + CanonicalSourceRankSQL + ` AS source_rank
         FROM usage_messages WHERE 1=1`
 	args := []any{}
 	query, args = appendRangeAndSources(query, args, from, to, sources)
@@ -1603,6 +1607,6 @@ func (s *Store) CountDistinctSessionsForDate(date string) (int64, error) {
 	}
 	defer db.Close()
 	var count int64
-	err = db.QueryRow("SELECT COUNT(DISTINCT "+canonicalSourceSQL+" || '::' || session_id) FROM usage_messages WHERE date = ?1", date).Scan(&count)
+	err = db.QueryRow("SELECT COUNT(DISTINCT "+CanonicalSourceSQL+" || '::' || session_id) FROM usage_messages WHERE date = ?1", date).Scan(&count)
 	return count, err
 }

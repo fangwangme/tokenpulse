@@ -35,7 +35,7 @@ func TestEngineConcurrentStateAccess(t *testing.T) {
 			if err == nil {
 				engine.Finish(request, ExecutionRecord{Success: true})
 			}
-			engine.InFlight("claude")
+			engine.InFlightAgent("claude")
 			_, _ = engine.WeeklyTriggered("claude")
 			_ = engine.StateSnapshot()
 			engine.UpdateConfig(cfg)

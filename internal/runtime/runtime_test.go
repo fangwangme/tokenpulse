@@ -371,7 +371,7 @@ func TestStopConcurrentWithRefreshAndKeeper(t *testing.T) {
 	if _, err := rt.TriggerKeeperPing("claude", ""); err == nil {
 		t.Fatal("TriggerKeeperPing accepted a ping after Stop")
 	}
-	if rt.Keeper.InFlight("claude") {
+	if rt.Keeper.InFlightAgent("claude") {
 		t.Fatal("keeper still in flight after Stop returned")
 	}
 }

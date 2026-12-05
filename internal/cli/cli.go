@@ -939,24 +939,23 @@ func runConfig(args []string) error {
 				args[1], strings.Join(quota.ProviderIDs, ", "))
 		}
 		enabled := args[0] == "enable"
-		if handled, err := patchRunningSettings(map[string]any{
+		handled, err := patchRunningSettings(map[string]any{
 			"providers." + args[1] + ".enabled": enabled,
-		}); err != nil {
-			return err
-		} else if handled {
-			printProviderState(args[1], enabled)
-			return nil
-		}
-		manager, err := config.New()
+		})
 		if err != nil {
 			return err
 		}
-		if enabled {
-			if err := manager.EnableProvider(args[1]); err != nil {
+		if !handled {
+			manager, err := config.New()
+			if err != nil {
 				return err
 			}
-		} else {
-			if err := manager.DisableProvider(args[1]); err != nil {
+			if enabled {
+				err = manager.EnableProvider(args[1])
+			} else {
+				err = manager.DisableProvider(args[1])
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1161,17 +1160,17 @@ func runConfigSet(setting string) error {
 		return fmt.Errorf("Unknown setting '%s'. Available settings:\n  quota_display_mode     (used | remaining)\n  show_empty_providers   (true | false)\n  account_display        (none | plan | full)\n  theme                  (auto | dark | light)\n  auto_refresh_interval  (0 | 1 | 2 | 5 | 10 | 15 — minutes, 0 = disabled)\n  refresh_quota          (true | false)\n  notification_level     (off | in_app | terminal | system)\n  notification_sound     (chime | none | a name under /System/Library/Sounds, e.g. Hero)\n  keeper_engine          (true | false)\n  keeper_antigravity_groups (gemini_flash | all)\n  quota_provider_order   (comma-separated provider IDs)", key)
 	}
 	canonicalKey, canonicalValue := canonicalSetting(key, cfg)
-	if handled, err := patchRunningSettings(map[string]any{canonicalKey: canonicalValue}); err != nil {
-		return err
-	} else if handled {
-		fmt.Printf("%s = %s\n", key, value)
-		return nil
-	}
-	if err := rt.ApplyLocalSetting(&cfg, canonicalKey, canonicalValue); err != nil {
+	handled, err := patchRunningSettings(map[string]any{canonicalKey: canonicalValue})
+	if err != nil {
 		return err
 	}
-	if err := manager.Save(&cfg); err != nil {
-		return err
+	if !handled {
+		if err := rt.ApplyLocalSetting(&cfg, canonicalKey, canonicalValue); err != nil {
+			return err
+		}
+		if err := manager.Save(&cfg); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("%s = %s\n", key, value)
 	return nil
