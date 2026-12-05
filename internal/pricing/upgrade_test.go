@@ -154,22 +154,40 @@ func TestCacheSetMigrationBackfillsExplicitZeroHistory(t *testing.T) {
 	}
 }
 
-func TestCacheSetMigrationDetectsUnmarkedOldPeriods(t *testing.T) {
-	dir := t.TempDir()
-	path := oldPeriodLedger(t, dir, 0, 0)
-	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)
-	writeFreshCatalog(t, dir, now, Price{
-		Input: 10, Output: 20, CacheReadSet: true, CacheWriteSet: true,
-		Tier: "official-global", Source: "openai",
-	})
-	db := seedHistoricalCosts(t, path, []string{"2026-11-25"}, 11)
-	defer db.Close()
-	if _, err := db.Exec("DELETE FROM app_state WHERE key = ?1", usage.PriceCacheSetMigrationKey); err != nil {
+func seedCurrentPeriod(t *testing.T, path string, readSet, writeSet bool) {
+	t.Helper()
+	db, err := usage.NewStore(path).Open()
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO model_price_periods
+        (model, effective_from, input_rate, output_rate, cache_read_rate, cache_write_rate,
+         cache_read_set, cache_write_set, tier, source)
+        VALUES ('gpt-5', '0000-01-01', 10, 20, 0, 0, ?1, ?2, 'official-global', 'openai')`,
+		boolInt(readSet), boolInt(writeSet)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCatalogFlagDropStartsNewPeriod(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage.db")
+	seedCurrentPeriod(t, path, true, true)
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)
+	yesterday := "2026-11-24"
+	today := "2026-11-25"
+	db := seedHistoricalCosts(t, path, []string{yesterday, today}, 0)
+	defer db.Close()
 
 	service := NewService(dir, path)
 	service.Now = func() time.Time { return now }
+	service.Loaded = true
+	service.FetchedAt = now
+	service.dirty = true
+	service.Catalog = map[string]Price{"gpt-5": {
+		Input: 10, Output: 20, Tier: "official-global", Source: "openai",
+	}}
 	if err := service.Sync(db); err != nil {
 		t.Fatal(err)
 	}
@@ -177,8 +195,61 @@ func TestCacheSetMigrationDetectsUnmarkedOldPeriods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(periods) != 1 || !periods[0].CacheReadSet || !periods[0].CacheWriteSet {
-		t.Fatalf("periods = %+v, want a detected migration", periods)
+	if len(periods) != 2 || periods[0].To != yesterday || periods[1].From != today ||
+		!periods[0].CacheReadSet || periods[1].CacheReadSet {
+		t.Fatalf("periods = %+v", periods)
+	}
+	var oldCost, newCost float64
+	if err := db.QueryRow("SELECT cost_usd FROM usage_messages WHERE date = ?1", yesterday).Scan(&oldCost); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT cost_usd FROM usage_messages WHERE date = ?1", today).Scan(&newCost); err != nil {
+		t.Fatal(err)
+	}
+	if oldCost != 0 || newCost != 11 {
+		t.Fatalf("costs = old %v new %v, want 0/11", oldCost, newCost)
+	}
+}
+
+func TestCatalogFlagAddStartsNewPeriodWithoutMigration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage.db")
+	seedCurrentPeriod(t, path, false, false)
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)
+	yesterday := "2026-11-24"
+	today := "2026-11-25"
+	db := seedHistoricalCosts(t, path, []string{yesterday, today}, 11)
+	defer db.Close()
+
+	service := NewService(dir, path)
+	service.Now = func() time.Time { return now }
+	service.Loaded = true
+	service.FetchedAt = now
+	service.dirty = true
+	service.Catalog = map[string]Price{"gpt-5": {
+		Input: 10, Output: 20, CacheReadSet: true, CacheWriteSet: true,
+		Tier: "official-global", Source: "openai",
+	}}
+	if err := service.Sync(db); err != nil {
+		t.Fatal(err)
+	}
+	periods, err := LoadPeriods(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(periods) != 2 || periods[0].To != yesterday || periods[1].From != today ||
+		periods[0].CacheReadSet || !periods[1].CacheReadSet {
+		t.Fatalf("periods = %+v", periods)
+	}
+	var oldCost, newCost float64
+	if err := db.QueryRow("SELECT cost_usd FROM usage_messages WHERE date = ?1", yesterday).Scan(&oldCost); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT cost_usd FROM usage_messages WHERE date = ?1", today).Scan(&newCost); err != nil {
+		t.Fatal(err)
+	}
+	if oldCost != 11 || newCost != 0 {
+		t.Fatalf("costs = old %v new %v, want 11/0", oldCost, newCost)
 	}
 }
 

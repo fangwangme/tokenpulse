@@ -527,11 +527,7 @@ func (s *Service) migrateCacheSetFlags(db *sql.DB) error {
 	if err := db.QueryRow("SELECT COUNT(*) FROM app_state WHERE key = ?1", usage.PriceCacheSetMigrationKey).Scan(&pending); err != nil {
 		return err
 	}
-	changes, err := cacheSetChanges(db, catalog)
-	if err != nil {
-		return err
-	}
-	if pending == 0 && len(changes) == 0 {
+	if pending == 0 {
 		return nil
 	}
 
@@ -540,7 +536,7 @@ func (s *Service) migrateCacheSetFlags(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	changes, err = cacheSetChanges(tx, catalog)
+	changes, err := cacheSetChanges(tx, catalog)
 	if err != nil {
 		return err
 	}
@@ -887,15 +883,7 @@ func (s *Service) SyncPeriods(db *sql.DB) (map[string]bool, error) {
 			continue
 		}
 		if active.Input == price.Input && active.Output == price.Output && active.CacheRead == price.CacheRead &&
-			active.CacheWrite == price.CacheWrite {
-			if active.CacheReadSet != price.CacheReadSet || active.CacheWriteSet != price.CacheWriteSet {
-				if _, err := tx.Exec(`UPDATE model_price_periods SET cache_read_set = ?1, cache_write_set = ?2
-                    WHERE model = ?3 AND effective_from = ?4`,
-					boolInt(price.CacheReadSet), boolInt(price.CacheWriteSet), model, active.From); err != nil {
-					return nil, err
-				}
-				changed[model] = true
-			}
+			active.CacheWrite == price.CacheWrite && active.CacheReadSet == price.CacheReadSet && active.CacheWriteSet == price.CacheWriteSet {
 			if active.Tier != price.Tier || active.Source != price.Source {
 				if _, err := tx.Exec("UPDATE model_price_periods SET tier = ?1, source = ?2 WHERE model = ?3 AND effective_from = ?4",
 					price.Tier, price.Source, model, active.From); err != nil {
