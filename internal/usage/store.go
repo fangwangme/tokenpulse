@@ -264,7 +264,7 @@ func (s *Store) DefaultSince(source string, requested *time.Time) (*time.Time, e
 	if err != nil {
 		return nil, err
 	}
-	if startedMs != nil {
+	if startedMs != nil && *startedMs > 0 {
 		started := time.UnixMilli(*startedMs).Local()
 		d := time.Date(started.Year(), started.Month(), started.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -refreshSlackDays)
 		inferred = &d

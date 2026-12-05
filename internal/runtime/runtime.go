@@ -582,7 +582,7 @@ func (r *Runtime) refreshInterval() time.Duration {
 func (r *Runtime) keeperLoop() {
 	for {
 		interval := 60 * time.Second
-		if cfg, err := r.Config.Load(); err == nil && cfg.Keeper.CheckIntervalSecs > 0 {
+		if cfg, _ := r.ConfigSnapshot(); cfg.Keeper.CheckIntervalSecs > 0 {
 			interval = time.Duration(cfg.Keeper.CheckIntervalSecs) * time.Second
 		}
 		if interval < 10*time.Second {
@@ -600,8 +600,8 @@ func (r *Runtime) keeperLoop() {
 }
 
 func (r *Runtime) runKeeperChecks() {
-	cfg, err := r.Config.Load()
-	if err != nil || !cfg.Keeper.Enabled {
+	cfg, _ := r.ConfigSnapshot()
+	if !cfg.Keeper.Enabled {
 		return
 	}
 	r.Keeper.UpdateConfig(cfg.Keeper)
@@ -805,7 +805,7 @@ func (r *Runtime) ApplyQuotaResults(results []quota.FetchResult) {
 	if len(recoveries) > 0 {
 		cfg, _ := r.ConfigSnapshot()
 		if cfg.Display.NotificationLevel != config.NotificationOff {
-			notification.NotifyQuotaRestored(cfg.Display.NotificationLevel, cfg.Display.NotificationSound, recoveries)
+			notification.NotifyQuotaRestoredQuiet(cfg.Display.NotificationLevel, cfg.Display.NotificationSound, recoveries)
 			if r.OnQuotaRecovery != nil {
 				r.OnQuotaRecovery("TokenPulse", notification.Summarize(recoveries))
 			}

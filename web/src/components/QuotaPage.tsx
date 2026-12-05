@@ -33,6 +33,8 @@ export function QuotaPage() {
   const [now, setNow] = createSignal(Date.now());
 
   const isLoading = () => !state.configReady || state.quotaLoading || refreshing();
+  const autoRefreshMs = 300_000;
+  let lastAutoAttempt = 0;
 
   const checkStaleRefresh = () => {
     if (!state.connected || !state.configReady || !state.quotaEnabled) return;
@@ -40,7 +42,10 @@ export function QuotaPage() {
     if (isLoading()) return;
     const staleMs = scanIntervalToMs(state.usageScanInterval) + 30_000;
     if (state.quotaUpdated === null || Date.now() - state.quotaUpdated > staleMs) {
-      void fetchQuota(state.usageScanInterval === "off", true);
+      const auto = state.usageScanInterval === "off";
+      if (auto && Date.now() - lastAutoAttempt < autoRefreshMs) return;
+      lastAutoAttempt = Date.now();
+      void fetchQuota(auto, true);
     }
   };
 

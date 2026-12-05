@@ -817,6 +817,9 @@ func (m *model) handleStatus(msg statusMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.lastAutoRequest.IsZero() {
 		m.lastAutoRequest = time.Now()
+		if msg.status.ScannedAt > 0 {
+			m.lastAutoRequest = time.UnixMilli(msg.status.ScannedAt)
+		}
 	}
 	if m.configValue().Display.AutoRefreshSecs == 0 && time.Since(m.lastAutoRequest) >= rt.AutoRefreshInterval {
 		m.lastAutoRequest = time.Now()

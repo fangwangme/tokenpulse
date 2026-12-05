@@ -34,6 +34,28 @@ func TestAcceptanceDefaultSinceHonorsEarlierExplicitDate(t *testing.T) {
 	}
 }
 
+func TestAcceptanceDefaultSinceIgnoresZeroRefreshStart(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "usage.db"))
+	latest := time.Date(2026, 11, 25, 0, 0, 0, 0, time.Local)
+	msg := provider.NewMessage("claude", "claude-sonnet-4-5", "anthropic", "s1", "k1",
+		latest.UnixMilli(), provider.TokenBreakdown{Input: 100})
+	msg.Date = "2026-11-25"
+	if _, err := store.IngestMessages([]provider.UnifiedMessage{msg}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordSourceAttempt("claude", latest.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.DefaultSince("claude", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := latest.AddDate(0, 0, -fallbackLookbackDays)
+	if got == nil || !got.Equal(want) {
+		t.Fatalf("DefaultSince with zero refresh start = %v, want %v", got, want)
+	}
+}
+
 func TestAcceptanceIngestRecomputesCostWhenTokensChange(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "usage.db"))
 	ts := time.Date(2026, 11, 25, 10, 0, 0, 0, time.Local).UnixMilli()

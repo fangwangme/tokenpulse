@@ -178,7 +178,7 @@ export const zh: Messages = {
   "settings.usageScanInterval": "刷新间隔",
   "settings.refreshOff": "关闭",
   "settings.refreshOffKeeperHint": "Keeper 每周空闲检测依赖额度刷新；刷新间隔当前为关闭。",
-  "settings.refreshIntervalHint": "电脑会按此间隔在后台刷新额度与用量并写入缓存；页面打开、切换和自动刷新都只读缓存。只有点右上角刷新按钮才会请求上游，60 秒内重复刷新会继续显示缓存。",
+  "settings.refreshIntervalHint": "开启时，电脑会按此间隔在后台刷新额度与用量并写入缓存；关闭时后台不轮询，但打开的前台页面仍每 5 分钟自动刷新一次。页面加载、切换和自动刷新其余情况下只读缓存。点右上角刷新按钮会立即请求上游，60 秒内重复刷新会继续显示缓存。",
   "home.title": "TokenPulse",
   "home.subtitle": "用量与订阅额度",
   "home.usage": "用量",

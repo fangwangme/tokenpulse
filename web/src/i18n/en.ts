@@ -177,7 +177,7 @@ export const en = {
   "settings.usageScanInterval": "Refresh interval",
   "settings.refreshOff": "Off",
   "settings.refreshOffKeeperHint": "Keeper weekly idle detection relies on quota refreshes; refresh interval is off.",
-  "settings.refreshIntervalHint": "The computer refreshes quota and usage in the background at this interval and writes it to the cache; pages, navigation and automatic reloads only read that cache. Only the top-right refresh button calls the providers, and a repeat within 60 seconds keeps showing the cache.",
+  "settings.refreshIntervalHint": "When enabled, the computer refreshes quota and usage in the background at this interval and writes it to the cache; when off, the background does not poll, but an open page still refreshes automatically once every 5 minutes. Page loads, navigation and automatic reloads otherwise read the cache. The top-right refresh button calls the providers immediately, and a repeat within 60 seconds keeps showing the cache.",
   "home.title": "TokenPulse",
   "home.subtitle": "Usage and subscription quota",
   "home.usage": "Usage",

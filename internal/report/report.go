@@ -528,12 +528,25 @@ func totalsFor(db *sql.DB, agents []string, from, to time.Time, untilMinutes *in
 	}
 	cutoff := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.Local).
 		Add(time.Duration(*untilMinutes) * time.Minute).UnixMilli()
-	query := `SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
-        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-        COUNT(*), COUNT(DISTINCT ` + canonicalSourceSQL + ` || '::' || session_id)
+	query := `WITH filtered AS (
+        SELECT date, ` + canonicalSourceSQL + ` AS source, session_id, message_key,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, cost_usd,
+            rowid AS source_rowid,
+            CASE WHEN source = 'antigravity' THEN 0 ELSE 1 END AS source_rank
         FROM usage_messages WHERE date >= ? AND date <= ? AND timestamp_ms <= ?`
 	args := []any{formatDate(from), formatDate(to), cutoff}
 	query, args = appendAgentFilter(query, args, agents)
+	query += `), ranked AS (
+        SELECT filtered.*, ROW_NUMBER() OVER (
+            PARTITION BY source, message_key
+            ORDER BY source_rank, total_tokens DESC, source_rowid DESC
+        ) AS rn
+        FROM filtered
+    )
+    SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(input_tokens),0),
+        COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+        COUNT(*), COUNT(DISTINCT source || '::' || session_id)
+    FROM ranked WHERE source <> 'antigravity' OR rn = 1`
 	var totals Totals
 	err := db.QueryRow(query, args...).Scan(&totals.Cost, &totals.Tokens, &totals.Input, &totals.Output,
 		&totals.CacheRead, &totals.CacheWrite, &totals.Messages, &totals.Sessions)
@@ -807,7 +820,7 @@ func (s *Service) Day(date string, agents []string) (DayDetail, error) {
 	if err != nil {
 		return DayDetail{}, err
 	}
-	detail := DayDetail{Date: date}
+	detail := DayDetail{Date: date, Agents: []DayAgent{}}
 	detail.Totals, err = rollupTotals(db, agents, day, day)
 	if err != nil {
 		return DayDetail{}, err
@@ -837,7 +850,7 @@ func (s *Service) Day(date string, agents []string) (DayDetail, error) {
 		if !ok {
 			index = len(detail.Agents)
 			agentIndex[agent] = index
-			detail.Agents = append(detail.Agents, DayAgent{Agent: agent})
+			detail.Agents = append(detail.Agents, DayAgent{Agent: agent, Models: []DayModel{}})
 		}
 		detail.Agents[index].Totals.Cost += totals.Cost
 		detail.Agents[index].Totals.Tokens += totals.Tokens
@@ -920,7 +933,10 @@ func (s *Service) Model(model, from, to string, agents []string) (ModelDetail, e
 	if err != nil {
 		return ModelDetail{}, err
 	}
-	detail := ModelDetail{Model: canonical, Company: modelid.DetectProviderFromModel(canonical)}
+	detail := ModelDetail{
+		Model: canonical, Company: modelid.DetectProviderFromModel(canonical),
+		Agents: []AgentTotals{}, PerDay: []ModelPerDay{},
+	}
 	detail.Totals, err = totalsForModel(db, agents, canonical, fromDate, toDate)
 	if err != nil {
 		return ModelDetail{}, err

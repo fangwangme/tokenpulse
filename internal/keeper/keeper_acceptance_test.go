@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/fangwangme/tokenpulse/internal/config"
+	"github.com/fangwangme/tokenpulse/internal/provider"
 )
 
 func TestAcceptanceUnresolvedModelRecordedInHistory(t *testing.T) {
@@ -168,5 +169,48 @@ func TestAcceptanceDailyRetryDoesNotCrossMidnight(t *testing.T) {
 	nextReqs := engine.CheckScheduled(nil, nextDay)
 	if len(nextReqs) != 1 || nextReqs[0].Agent != "claude" || nextReqs[0].Trigger != TriggerDaily {
 		t.Fatalf("next day daily requests = %+v, want 1 claude daily request", nextReqs)
+	}
+}
+
+func TestAcceptanceWeeklyFailureClearedOnSuccessSurvivesReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keeper_state.json")
+	state := TriggerState{
+		DailyTriggered:  map[string]string{},
+		DailyRetryAfter: map[string]time.Time{},
+		DailyRetryCount: map[string]int{},
+		WeeklyTriggered: map[string]time.Time{},
+		WeeklyFailed:    map[string]bool{"claude": false, "antigravity:g1": true},
+	}
+	state.Save(path)
+	loaded := LoadState(path)
+	if _, ok := loaded.WeeklyFailed["claude"]; ok {
+		t.Fatal("weekly_failed=false was serialized and restored as failed")
+	}
+	if !loaded.WeeklyFailed["antigravity:g1"] {
+		t.Fatal("weekly_failed=true was lost")
+	}
+
+	cfg := config.Default().Keeper
+	cfg.Enabled = true
+	engine := NewEngine(cfg, path)
+	engine.State.WeeklyFailed["claude"] = true
+	engine.Finish(Request{Agent: "claude", Key: "claude", Trigger: TriggerWeekly}, ExecutionRecord{Success: true})
+	reloaded := LoadState(path)
+	if _, ok := reloaded.WeeklyFailed["claude"]; ok {
+		t.Fatal("successful weekly finish restored a failed entry")
+	}
+
+	engine.State.WeeklyFailed["claude"] = true
+	snapshot := provider.QuotaSnapshot{
+		Provider: "claude",
+		Windows:  []provider.RateWindow{{Label: "7d", UsedPercent: 0}},
+	}
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.Local)
+	if reqs := engine.CheckQuota([]provider.QuotaSnapshot{snapshot}, now); len(reqs) != 1 {
+		t.Fatalf("weekly quota requests = %+v, want 1", reqs)
+	}
+	afterQuota := LoadState(path)
+	if _, ok := afterQuota.WeeklyFailed["claude"]; ok {
+		t.Fatal("weekly quota start restored a failed entry")
 	}
 }

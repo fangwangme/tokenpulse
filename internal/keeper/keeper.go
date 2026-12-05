@@ -476,8 +476,10 @@ func (s TriggerState) Save(path string) {
 		DailyTriggered: s.DailyTriggered, DailyRetryAfter: s.DailyRetryAfter,
 		DailyRetryCount: s.DailyRetryCount, WeeklyTriggered: s.WeeklyTriggered,
 	}
-	for key := range s.WeeklyFailed {
-		payload.WeeklyFailed = append(payload.WeeklyFailed, key)
+	for key, failed := range s.WeeklyFailed {
+		if failed {
+			payload.WeeklyFailed = append(payload.WeeklyFailed, key)
+		}
 	}
 	sort.Strings(payload.WeeklyFailed)
 	data, err := json.MarshalIndent(payload, "", "  ")
@@ -831,7 +833,7 @@ func (e *Engine) CheckQuota(snapshots []provider.QuotaSnapshot, now time.Time) [
 				continue
 			}
 			e.State.WeeklyTriggered[target.Key] = now
-			e.State.WeeklyFailed[target.Key] = false
+			delete(e.State.WeeklyFailed, target.Key)
 			e.markLocked(target.Key, true)
 			e.persistLocked()
 			requests = append(requests, Request{
@@ -868,7 +870,11 @@ func (e *Engine) Finish(request Request, record ExecutionRecord) {
 		}
 		e.persistLocked()
 	case TriggerWeekly:
-		e.State.WeeklyFailed[request.Key] = !record.Success
+		if record.Success {
+			delete(e.State.WeeklyFailed, request.Key)
+		} else {
+			e.State.WeeklyFailed[request.Key] = true
+		}
 		e.persistLocked()
 	}
 }

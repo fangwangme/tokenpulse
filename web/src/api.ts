@@ -246,11 +246,11 @@ export async function request(message: {
     return {
       date: raw.date,
       totals: raw.totals,
-      agents: raw.agents.map(
+      agents: (raw.agents ?? []).map(
         (agent): UsageDayAgent => ({
           agent: agent.agent,
           ...agent.totals,
-          models: agent.models,
+          models: agent.models ?? [],
         }),
       ),
     };
@@ -281,7 +281,7 @@ function mapQuota(raw: RawQuota): QuotaProviderState[] {
             plan: entry.snapshot.plan,
             account: entry.snapshot.account,
             fetchedAt: millis(entry.snapshot.fetchedAt) ?? Date.now(),
-            windows: entry.snapshot.windows.map((window) => ({
+            windows: (entry.snapshot.windows ?? []).map((window) => ({
               id: window.id,
               label: window.label,
               family: window.family,

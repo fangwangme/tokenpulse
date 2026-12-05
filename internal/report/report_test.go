@@ -147,6 +147,39 @@ func TestComparisonForTodayStopsAtTheCurrentMinute(t *testing.T) {
 	}
 }
 
+func TestComparisonDeduplicatesAntigravitySources(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)
+	service, db, _ := newReport(t, now)
+	day := "2026-11-18"
+	at := time.Date(2026, 11, 18, 10, 0, 0, 0, time.Local)
+	source := func(client, session, key string, input, output int64) provider.UnifiedMessage {
+		msg := provider.NewMessage(client, "gemini-3-pro", "google", session, key,
+			at.UnixMilli(), provider.TokenBreakdown{Input: input, Output: output})
+		msg.Date, msg.PricingDay, msg.ParserVersion = day, day, "antigravity-v1"
+		return msg
+	}
+	insertMessage(t, db, source("antigravity-cli", "s1", "dup", 60, 40), 1, false)
+	insertMessage(t, db, source("antigravity", "s1", "dup", 72, 48), 1.2, false)
+	insertMessage(t, db, source("antigravity-ide", "s2", "legacy-only", 30, 20), 0.5, false)
+
+	result, err := service.Report(Params{Preset: "today", Agents: []string{"antigravity"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Comparison == nil || result.Comparison.UntilMinutes == nil {
+		t.Fatalf("expected a same-time comparison, got %+v", result.Comparison)
+	}
+	if result.Comparison.Totals.Tokens != 170 {
+		t.Fatalf("comparison tokens = %d, want 170", result.Comparison.Totals.Tokens)
+	}
+	if result.Comparison.Totals.Messages != 2 {
+		t.Fatalf("comparison messages = %d, want 2", result.Comparison.Totals.Messages)
+	}
+	if result.Comparison.Totals.Sessions != 2 {
+		t.Fatalf("comparison sessions = %d, want 2", result.Comparison.Totals.Sessions)
+	}
+}
+
 // Protects usage-report.md "Comparison": a period compares the N days before.
 func TestPeriodComparisonUsesPreviousWindow(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.Local)

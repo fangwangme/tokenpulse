@@ -938,21 +938,29 @@ func runConfig(args []string) error {
 			return fmt.Errorf("Unknown quota provider '%s'. Configurable quota providers: %s. (Usage parsing is not configured here.)",
 				args[1], strings.Join(quota.ProviderIDs, ", "))
 		}
+		enabled := args[0] == "enable"
+		if handled, err := patchRunningSettings(map[string]any{
+			"providers." + args[1] + ".enabled": enabled,
+		}); err != nil {
+			return err
+		} else if handled {
+			printProviderState(args[1], enabled)
+			return nil
+		}
 		manager, err := config.New()
 		if err != nil {
 			return err
 		}
-		if args[0] == "enable" {
+		if enabled {
 			if err := manager.EnableProvider(args[1]); err != nil {
 				return err
 			}
-			fmt.Printf("Quota provider '%s' enabled\n", args[1])
 		} else {
 			if err := manager.DisableProvider(args[1]); err != nil {
 				return err
 			}
-			fmt.Printf("Quota provider '%s' disabled\n", args[1])
 		}
+		printProviderState(args[1], enabled)
 		return nil
 	case "set":
 		if len(args) < 2 {
@@ -1153,20 +1161,43 @@ func runConfigSet(setting string) error {
 		return fmt.Errorf("Unknown setting '%s'. Available settings:\n  quota_display_mode     (used | remaining)\n  show_empty_providers   (true | false)\n  account_display        (none | plan | full)\n  theme                  (auto | dark | light)\n  auto_refresh_interval  (0 | 1 | 2 | 5 | 10 | 15 — minutes, 0 = disabled)\n  refresh_quota          (true | false)\n  notification_level     (off | in_app | terminal | system)\n  notification_sound     (chime | none | a name under /System/Library/Sounds, e.g. Hero)\n  keeper_engine          (true | false)\n  keeper_antigravity_groups (gemini_flash | all)\n  quota_provider_order   (comma-separated provider IDs)", key)
 	}
 	canonicalKey, canonicalValue := canonicalSetting(key, cfg)
+	if handled, err := patchRunningSettings(map[string]any{canonicalKey: canonicalValue}); err != nil {
+		return err
+	} else if handled {
+		fmt.Printf("%s = %s\n", key, value)
+		return nil
+	}
 	if err := rt.ApplyLocalSetting(&cfg, canonicalKey, canonicalValue); err != nil {
 		return err
 	}
 	if err := manager.Save(&cfg); err != nil {
 		return err
 	}
-	if dataDir, err := paths.DataDir(); err == nil {
-		client := remote.NewLocalClient(dataDir)
-		if _, err := client.Status(); err == nil {
-			_ = client.Patch("/api/settings", map[string]any{canonicalKey: canonicalValue}, nil)
-		}
-	}
 	fmt.Printf("%s = %s\n", key, value)
 	return nil
+}
+
+func patchRunningSettings(updates map[string]any) (bool, error) {
+	dataDir, err := paths.DataDir()
+	if err != nil {
+		return false, nil
+	}
+	client := remote.NewLocalClient(dataDir)
+	if _, err := client.Status(); err != nil {
+		return false, nil
+	}
+	if err := client.Patch("/api/settings", updates, nil); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func printProviderState(provider string, enabled bool) {
+	state := "disabled"
+	if enabled {
+		state = "enabled"
+	}
+	fmt.Printf("Quota provider '%s' %s\n", provider, state)
 }
 
 func canonicalSetting(key string, cfg config.Config) (string, any) {

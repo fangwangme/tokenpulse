@@ -260,7 +260,7 @@ func (m *model) changeSetting() tea.Cmd {
 		return m.patchSettings(map[string]any{"display.notification_level": string(cfg.Display.NotificationLevel.Next())}, "Notification level")
 	case "notification_sound":
 		next := nextNotificationSound(cfg.Display.NotificationSound)
-		notification.PlayAlertSound(next)
+		notification.PlayAlertSoundQuiet(next)
 		return m.patchSettings(map[string]any{"display.notification_sound": next}, "Notification sound")
 	case "keeper_engine":
 		return m.patchSettings(map[string]any{"keeper.enabled": !cfg.Keeper.Enabled}, "Keeper engine")
