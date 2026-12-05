@@ -238,9 +238,12 @@ func (m *model) drawCompactQuotaRow(c *canvas, area rect, snapshot provider.Quot
 		if blocked[i] {
 			color = theme.dim
 		}
-		part := fmt.Sprintf("%s %.0f%%", tags[i], shown)
-		c.setClip(x, area.y, area.right(), part, fgStyle(color))
-		x += len([]rune(part))
+		tag := tags[i] + " "
+		pct := fmt.Sprintf("%.0f%%", shown)
+		c.setClip(x, area.y, area.right(), tag, fgStyle(theme.fg))
+		x += len([]rune(tag))
+		c.setClip(x, area.y, area.right(), pct, fgStyle(color))
+		x += len([]rune(pct))
 		if i+1 < len(windows) {
 			c.setClip(x, area.y, area.right(), " · ", fgStyle(theme.fg))
 			x += 3
