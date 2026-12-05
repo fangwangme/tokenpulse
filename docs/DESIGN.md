@@ -14,8 +14,8 @@ through a TUI, CLI, and mobile web app.
   Keeper execution while serving the embedded mobile PWA and syncing with the
   TUI over a local Unix socket.
 
-Supported usage sources: Claude Code, Codex, OpenCode, Gemini CLI (historical),
-Pi, GitHub Copilot, and Antigravity.
+Supported usage sources: Claude Code, Codex, OpenCode, Gemini CLI, Pi,
+GitHub Copilot, and Antigravity.
 
 The binary is cgo-free and statically linked. The TUI uses Bubble Tea; the
 phone app is Solid + TypeScript + Vite and is embedded at build time.
@@ -51,10 +51,10 @@ agent session files / APIs
   rollups (`daily_model_usage`, `daily_session_usage`), per-file incremental
   cursors (`scanned_files`), and per-source scan health (`source_refresh_state`).
   A scan replaces the rows it parsed, preserves stored costs for unchanged rows,
-  and rebuilds affected days in one transaction. Parser versions and the
-  one-time Codex repair are documented in
+  and rebuilds affected days in one transaction. Parser versions, incremental
+  cursors, and migration rules are documented in
   [`specs/usage-sources.md`](specs/usage-sources.md) and
-  [`specs/go-rewrite.md`](specs/go-rewrite.md).
+  [`specs/runtime.md`](specs/runtime.md).
 - `internal/quota` reads provider credentials without ever refreshing or writing
   them. Snapshots, observation history, and daily/monthly compacted summaries
   live in `tokenpulse.db` ([`specs/quota.md`](specs/quota.md),
@@ -95,10 +95,11 @@ agent session files / APIs
 
 `tokenpulse` reads the ledger first. If `serve` is running, it reuses the
 serve-owned scan and cache; otherwise it scans in the background and shows the
-TUI immediately. `--no-scan` always reads the cached ledger. Read-only commands
-open SQLite with `mode=ro`, so a concurrent scan cannot produce
-`SQLITE_BUSY`. `serve` opens its local socket and warms its caches first, then
-refreshes usage and quota immediately and on the configured interval. When
+TUI immediately. `--no-scan` upgrades an older ledger schema once if needed,
+then reads only the cached ledger without starting a scan. Read-only queries
+open SQLite with `mode=ro`, so a concurrent scan cannot produce `SQLITE_BUSY`.
+`serve` opens its local socket and warms its caches first, then refreshes usage
+and quota immediately and on the configured interval. When
 `display.auto_refresh_secs` is 0, the background loop stops after the startup
 refresh and open foreground TUI/Web clients request a refresh every five
 minutes, deduplicated on the server.
@@ -129,20 +130,20 @@ tokenpulse/
 │   ├── paths/                    # data-directory resolution
 │   ├── pricing/                  # catalog, price periods and reprice
 │   ├── provider/                 # shared data contracts
-│   ├── quota/                    # read-only fetchers and cache
+│   ├── quota/                    # read-only fetchers, cache, and compaction
 │   ├── remote/                   # serve, auth, API, Tailscale, push, client
-│   ├── report/                   # shared usage report queries
+│   ├── report/                   # shared rollup-backed usage report queries
 │   ├── runtime/                  # single-writer runtime, flock, event bus, Client
 │   ├── scan/                     # refresh orchestration
 │   ├── service/                  # systemd/launchd install
-│   ├── summary/                  # 0.6-compatible JSON/text summary
-│   ├── tui/                      # Bubble Tea dashboard
-│   ├── usage/                    # parsers and SQLite ledger
+│   ├── summary/                  # CLI JSON/text summary builder
+│   ├── tui/                      # Bubble Tea dashboard (tui, attach, canvas, theme, pages)
+│   ├── usage/                    # parsers, file cursors, and SQLite ledger
 │   └── version/                  # the single version constant
 ├── web/                          # Solid + TypeScript + Vite phone app
 ├── npm/                          # launcher and package assembly
-├── testdata/parity/              # synthetic fixtures and 0.6.16 goldens
-└── docs/specs/                   # binding behaviour
+├── testdata/parity/              # synthetic parser and quota fixtures + parity goldens
+└── docs/specs/                   # binding behavior
 ```
 
 ---
@@ -154,10 +155,11 @@ tokenpulse/
   and `service install|uninstall|status`. Full command reference in
   [`USAGE.md`](USAGE.md) and [`specs/cli.md`](specs/cli.md).
 - **Desktop TUI** — seven tabs (`Overview`, `Models`, `Daily`, `Activity`,
-  `Quota`, `Keeper`, `Settings`) rendered over `runtime.Client`. Attaches to a
-  running `serve` over `serve.sock` or hosts an in-process runtime locally. See
-  [`USAGE.md#terminal-dashboard-tui`](USAGE.md#terminal-dashboard-tui),
-  [`modules/tui.md`](modules/tui.md), and
+  `Quota`, `Keeper`, `Settings`) rendered over `runtime.Client` via a
+  fixed-coordinate cell buffer (`canvas.go`), `attach.go`, `theme.go`, and
+  per-page renderers. Attaches to a running `serve` over `serve.sock` or hosts
+  an in-process runtime locally. See
+  [`USAGE.md#terminal-dashboard-tui`](USAGE.md#terminal-dashboard-tui) and
   [`specs/tui-usage.md`](specs/tui-usage.md).
 - **Phone app** — Solid + TypeScript + Vite PWA under `web/`, embedded into the
   binary via `go:embed` (or served from disk via `serve --web-dir`). Pairing

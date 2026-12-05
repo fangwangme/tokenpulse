@@ -259,7 +259,7 @@ and cut a new patch version.
 To rehearse the whole thing without touching the registry:
 
 ```bash
-node npm/scripts/build-packages.mjs --version 0.7.0 --artifacts dist --out .local/npm-dist
+node npm/scripts/build-packages.mjs --version X.Y.Z --artifacts dist --out .local/npm-dist
 node npm/scripts/publish-packages.mjs .local/npm-dist --dry-run
 ```
 

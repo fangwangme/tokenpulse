@@ -9,9 +9,8 @@ rules every surface shares.
 ## Snapshot
 
 A provider's quota is one snapshot: `provider`, optional `plan`, optional
-`account`, `windows`, the credit fields the Rust release already carries
-(Codex credit balance, and rate-limit reset credits with their expiry), optional
-`extraUsage` and `fetchedAt`.
+`account`, `windows`, optional credit balance and rate-limit reset credits
+with expiry (Codex), optional `extraUsage` (Claude), and `fetchedAt`.
 
 A window has `id`, `label`, optional `family` (the model family it meters, such
 as `Gemini`, `Claude`, `Opus`), `usedPercent` (0–100 as reported), `periodMs`
@@ -56,15 +55,9 @@ the API lists weekly first.
   elapsed)`, the time until the window runs out at the current rate.
 - otherwise → `behind`.
 
-The Rust releases named these two the other way round (`behind` for a window
-used faster than time) and inverted the colors to compensate, and colored
-gauges at 50/75. Both are replaced by the rules here; they are not parity.
-
 **Status color**, one rule for bars, dots and figures: danger when exhausted or
 ahead; warn when level is warn or pace is on track; good otherwise. Pace text:
-good for behind, warn for on track, danger for ahead or exhausted. An earlier
-design colored bars by pace and numbers by share, which put a red bar next to a
-yellow number.
+good for behind, warn for on track, danger for ahead or exhausted.
 
 Whether bars show remaining or used share is the `quota_display_mode` setting,
 not a page toggle; the bar, the time marker and the legend all follow it.
@@ -76,13 +69,10 @@ display modes, including when the marker falls inside the filled share. In
 
 ## Credentials are read-only
 
-TokenPulse never refreshes, rotates or writes an agent's credentials. A
-rotating refresh token used by both TokenPulse and the agent can sign the agent
-out, and a long-running `serve` would make that likely; the gain is only a
-quota figure. This replaces the Claude, Codex and Antigravity token refresh of
-the Rust releases, including Antigravity's copy of a Keychain credential into
-`~/.gemini/antigravity-cli/antigravity-oauth-token`: TokenPulse writes no file
-of an agent's at all, and OpenCode Go follows the same read-only rule.
+TokenPulse never refreshes, rotates, or writes an agent's credentials. A
+rotating refresh token used concurrently by TokenPulse and the agent could sign
+the agent out, especially under a long-running `serve`. TokenPulse writes no
+agent credential file at all.
 
 - Credential sources are read in their existing order. A source whose access
   token has expired is skipped; when every source is expired or the usage call

@@ -45,8 +45,8 @@ Antigravity logs planner and worker steps under names that say which Gemini
 family ran but not which version: labels such as `Orchestrator (Carbon)`,
 `Orchestrator (Argon)` or `Gemini Flash`, and routing slugs. Each such step
 merges into the official model of that family that was current on the step's
-date, instead of a synthetic row of its own (decided 2026-11-25; rejected:
-hardcoding current generation numbers, keeping separate orchestrator rows).
+date, instead of creating a synthetic orchestrator row or hardcoding generation
+numbers.
 
 - **Family from a routing slug**: `gemini-pro-orchestrator` → `carbon`;
   `gemini-pro-orchestrator-g1-pro` → `argon`; `gemini-pro-orchestrator-<x>` →

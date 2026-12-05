@@ -57,8 +57,7 @@ Paths: `~/.codex/sessions`, `~/.codex/archived_sessions`,
 `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions` (`~/.codex` when
 unset), `**/*.jsonl`, `**/*.jsonl.zst` and `**/*.zst`. Compressed files are
 decoded with a pure-Go zstd decoder; no external `zstd` and no cgo. The parser
-version stays `codex-v4`: compressed support and the upgrade repair do not
-change the row shape for files the Rust release already read.
+version is `codex-v4`.
 
 `session_meta` gives the session id, `model_provider` (default `openai`) and
 model; a forked or sub-agent session (`forked_from_id`, `parent_thread_id`, or
@@ -72,11 +71,11 @@ is kept, with the unaccounted remainder in input so the ledger total is
 correct. The key is session, timestamp, model, input, output, cache read and
 reasoning.
 
-On the first 0.7.0 run against an existing ledger, every readable Codex
-session is reparsed once and its rows are replaced. Rows of sessions whose
-source file no longer exists are left untouched; `--rebuild-all` uses the same
-session-level rule for Codex. Later refreshes are incremental and include
-compressed files whose arrival time is in the window.
+A one-time upgrade repair (`codex-zstd-repair-v1` in `app_state`) reparses
+every readable Codex session once and replaces its rows while leaving rows of
+deleted source files untouched; `--rebuild-all` uses the same session-level
+rule for Codex. Later refreshes are incremental and include compressed files
+whose arrival time is in the window.
 
 ## Gemini (`gemini-v3`)
 

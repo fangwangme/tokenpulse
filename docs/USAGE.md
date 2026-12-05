@@ -73,19 +73,6 @@ socket (`● web`) and stays in sync with the phone; otherwise it runs an
 in-process runtime (`● local`). Pass `--since YYYY-MM-DD` to open on a custom
 range from that date to today, or `--no-scan` to read only the cached ledger.
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="images/tui-overview-dark.png">
-    <img src="images/tui-overview-light.png" width="728" alt="TokenPulse TUI Overview, 30 days">
-  </picture>
-</p>
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="images/tui-quota-dark.png">
-    <img src="images/tui-quota-light.png" width="728" alt="TokenPulse TUI Quota provider cards">
-  </picture>
-</p>
-
 ### Tabs
 
 The TUI has seven tabs (switch with `←`/`→`, `h`/`l`, `Tab`/`Shift+Tab`, or by
@@ -163,7 +150,7 @@ tokenpulse --csv models
 ### Filters & Maintenance
 
 ```bash
-# Read the cached ledger without scanning
+# Read the cached ledger without scanning (upgrades an older schema once if needed)
 tokenpulse --no-scan
 
 # Show data starting from a specific date
@@ -269,8 +256,9 @@ reset.
 
 Because every ping spends real quota, the engine ships **disabled**. Enable it
 in the Keeper or Settings tab, then opt in per agent. Wakeup times, prompts, and
-command templates live under `[keeper]` in `config.toml`; Keeper picks the
-cheapest active model per agent from local catalogs at startup and once a day.
+command templates live under `[keeper]` in `config.toml`; Keeper resolves the
+cheapest active model per agent from local catalogs when a ping runs (and for
+non-primary Antigravity groups via `agy models`).
 The Keeper tab shows the newest 20 runs; full history stays in `tokenpulse.db`.
 
 ## Data Sources & Model
@@ -301,8 +289,7 @@ attributed across multiple tools:
 
 - **Agent** — the coding tool you used (`Claude Code`, `Codex`,
   `GitHub Copilot`, `OpenCode`, `Gemini CLI`, `PI`, `Antigravity`).
-- **Provider** — the model vendor (`Anthropic`, `OpenAI`, `Google`,
-  `GitHub Copilot`).
+- **Provider** — the model vendor (`Anthropic`, `OpenAI`, `Google`, etc.).
 
 ## Local Storage
 

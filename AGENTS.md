@@ -1,4 +1,4 @@
-# Global Claude Code Rules
+# TokenPulse Agent Guidelines
 
 ## Project Structure
 - Work in a non-`main` git worktree for normal development
@@ -26,7 +26,7 @@
   `TOKENPULSE_DATA_DIR=<worktree>/.local/data/tokenpulse` and
   `TOKENPULSE_CONFIG_PATH=<worktree>/.local/data/tokenpulse/config.toml`; the
   binary shows `<version> (test)` and refuses to run in test mode without a
-  data directory (`docs/specs/go-rewrite.md`).
+  data directory (`docs/specs/runtime.md`).
 - Seed the data directory with copies of the main data files: SQLite through
   `sqlite3 -readonly <src> ".backup '<dst>'"`, the config and
   `keeper_state.json` with `cp`. After copying, keep the worktree development
@@ -47,8 +47,10 @@
 - Run `gofmt -l .`, `go vet ./...` and `go test -race ./...`; the web app is
   built with Node before the binary so the embedded assets are current.
 ## Architecture
-- **Remote**: `tokenpulse serve` in `internal/remote` owns scanning and quota
-  refreshes, serves the HTTP API, the local Unix socket and the embedded Solid +
-  TypeScript web app in `web/`
-- **Logging**: rotating file under `~/.local/share/tokenpulse/log/`; never
-  stdout, which would corrupt the TUI
+- **Runtime**: `internal/runtime` is the single writer and scheduler for a data
+  directory behind `runtime.lock`, shared by `serve` and the standalone TUI
+- **Remote**: `tokenpulse serve` in `internal/remote` exposes the HTTP API,
+  WebSocket events, local Unix socket, and embedded Solid + TypeScript web app
+  in `web/`
+- **Logging**: daily rotating files under `<data dir>/log/` (14-day retention);
+  never stdout, which would corrupt the TUI

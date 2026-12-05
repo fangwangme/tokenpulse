@@ -5,11 +5,6 @@ way, and every surface that shows cost says so. Token counts are facts read
 from agent files, some of which no longer exist on disk; prices and costs are
 derived from them and can always be recomputed.
 
-This replaces the earlier LiteLLM-first selection with fuzzy, alias, family and
-nearest-version matching, and the per-day pricing snapshots. Those picked
-reseller or neighbouring-model prices for models whose owner publishes its own
-price.
-
 ## Catalog sources
 
 - `models.dev` (`https://models.dev/api.json`) is the primary catalog. LiteLLM's
@@ -27,10 +22,9 @@ price.
   stays selected, no price period is synced, and the disk cache is not
   overwritten. A LiteLLM failure alone keeps the `models.dev` result, and the
   cache is written.
-- A cache with another `schemaVersion` is ignored, and the Rust releases'
-  `pricing.json` is never read, so an upgrade never prices from the retired
-  selection.
-  Prices stay unavailable until the first successful `models.dev` fetch.
+- A cache with another `schemaVersion` is ignored, and legacy `pricing.json`
+  files are never read. Prices stay unavailable until the first successful
+  `models.dev` fetch.
 - Official `release_date` metadata is kept in the cache and synced into
   `model_releases` for Antigravity's unversioned-family resolution
   (`antigravity-model-aliases.md`).
@@ -128,14 +122,13 @@ price never writes one.
 - No sync runs from an unavailable or empty catalog, so an offline start can
   never close every period.
 
-### Migration from the Rust releases
+### Upgrading older ledgers
 
-The ledger gains `unpriced` on each message, set to 1 where the stored cost is
-0 and the tokens are not, else 0. A message with a stored cost above 0 keeps
-that cost, byte for byte, until the user runs `reprice --apply`. Unpriced
-messages of every date are backfilled by the first sync as any unpriced
-message is: they had no cost, and gain the period price that covers them. The
-per-day pricing snapshots are no longer read.
+When migrating a ledger without the `unpriced` column, `unpriced` is set to 1
+where stored cost is 0 and tokens are non-zero (else 0). Messages with a stored
+cost above 0 keep that cost byte for byte until `reprice --apply`; unpriced
+messages are backfilled on the first catalog sync. Legacy per-day pricing
+snapshots are ignored.
 
 ## Reprice
 

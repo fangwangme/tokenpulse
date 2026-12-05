@@ -1,18 +1,13 @@
 # TUI Pages
 
-The TUI draws the 0.6.16 desktop dashboard on the 0.7 runtime. It has seven
-tabs — **Overview**, **Models**, **Daily**, **Activity**, **Quota**,
-**Keeper**, **Settings** — laid out, labelled and keyed as in the Rust release
-(`v0.6.16:tokenpulse-cli/src/tui/`; its screenshots are `docs/images/*.png` at
-the commit before #108). It takes the phone's range model and detail panels
-where the old dashboard had none. It opens on Overview.
+The terminal dashboard has seven tabs — **Overview**, **Models**, **Daily**,
+**Activity**, **Quota**, **Keeper**, and **Settings** — opening on Overview.
 
-The TUI is a frontend of `runtime.Client` only (`remote.md` "Desktop TUI"): it
-reads the report, day detail, model detail, quota, Keeper records, status and
-config the phone reads, and needs no API of its own. Where 0.6.16 and 0.7 rules
-differ, the layout is 0.6.16's and the numbers are 0.7's (`usage-report.md`,
-`pricing.md`, `quota.md`), so the TUI and the phone show the same values.
-Theme, table layout and truncation follow `tui-theme.md` and
+The TUI is a thin Bubble Tea frontend over `runtime.Client` (`remote.md`
+"Desktop TUI"): it reads the same usage reports, day/model details, quota
+snapshots, Keeper records, status, and config as the phone app, so both
+surfaces show identical numbers (`usage-report.md`, `pricing.md`, `quota.md`).
+Theme, table layout, and truncation follow `tui-theme.md` and
 `tui-table-layout.md`.
 
 ## Range and filter
@@ -38,8 +33,8 @@ Theme, table layout and truncation follow `tui-theme.md` and
    its own second line (`usage-report.md` "Comparison"); a single day shows
    none (1-line KPI). The TUI omits the API-pricing estimate and unpriced-model
    disclaimer lines.
-2. **Chart** — the 0.6.16 stacked daily bar chart over the range's days, with
-   0.6.16's axis and date ticks. Bars use a fixed width based on chart width
+2. **Chart** — stacked daily bar chart over the range's days, with y-axis and
+   date ticks. Bars use a fixed width based on chart width
    (2 columns below 80, 3 for 80–139, 4 from 140), solid with no gap, and
    centred. Longer ranges draw the newest days that fit rather than thinning
    bars. Its title is `Token Usage (N days)` or `Cost Usage (N days)`, where N
@@ -51,12 +46,12 @@ Theme, table layout and truncation follow `tui-theme.md` and
    - The legend is `● Anthropic  ● OpenAI  ● Google  ● Others` in the company
      colors.
    - A single-day range has no chart; the model table takes its space.
-3. **Top models** — the 0.6.16 table: `Model`, `Agent`, `Tokens`, `Cost`, `%`.
+3. **Top models** — table with `Model`, `Agent`, `Tokens`, `Cost`, `%`.
    `Enter` opens the selected model's detail popup (same as Models).
 
 ## Models
 
-- The 0.6.16 table with the columns of `tui-table-layout.md`. `c`, `t` and `d`
+- Full model table with the columns of `tui-table-layout.md`. `c`, `t` and `d`
   sort by cost, tokens and last used; pressing the active key again reverses
   the order.
 - Models and Overview Top models show no footer when every row fits; when rows
@@ -84,11 +79,11 @@ Theme, table layout and truncation follow `tui-theme.md` and
 
 - **Window** — 365 days ending today, extended back to January 1 when that is
   earlier, and never before the first data day. It ignores the range.
-- The 0.6.16 Monday-start year heatmap with active days, current and longest
+- Monday-start year heatmap with active days, current and longest
   streak and the legend; `t` and `c` choose the metric.
 - **Legend levels** — left-clicking one of the five legend blocks shows
   `Level N: <low> - <high>` in the heatmap footer in the current metric
-  (thresholds at 20/40/60/80% of the window's maximum, as in 0.6.16; level 1
+  (thresholds at 20/40/60/80% of the window's maximum; level 1
   starts at 0 and level 5 ends at the maximum). Cells are not highlighted.
   Clicking the active block again, or pressing `t` / `c`, clears the label.
 - **Period overview** — tokens and cost for `Today`, `Week` (Monday of this
@@ -109,17 +104,17 @@ Theme, table layout and truncation follow `tui-theme.md` and
 
 ## Quota
 
-- The 0.6.16 provider cards: two columns from a width of 110, standard cards
+- Multi-column provider cards: two columns from a width of 110, standard cards
   (up to four windows) above tall cards, gradient gauges, pace, reset time,
   plan and account per `display.account_display`, banked resets and extra
-  usage. OpenCode Go gets the same card.
+  usage.
 - Cards follow `display.quota_provider_order`. Disabled providers are hidden;
   with `display.show_empty_providers` an enabled provider without a snapshot
   shows an empty card. Windows, percentages and pace follow `quota.md`.
 
 ## Keeper
 
-- The 0.6.16 agent cards and execution log with provider-colored agent titles/headers,
+- Agent cards and execution log with provider-colored agent titles/headers,
   status colors (success/failure), highlighted wakeup/trigger/prompt spans, and
   mouse click on cards plus wheel scroll on the execution log. `↑`/`↓`/`Tab` select an agent,
   `1`/`d` toggle its 5h keeper, `2`/`w` its weekly keeper, `p` runs a manual
@@ -130,8 +125,8 @@ Theme, table layout and truncation follow `tui-theme.md` and
 
 ## Settings
 
-- The 0.6.16 settings list plus the 0.7 rows, including **Web remote**
-  (`remote.md` "Desktop TUI").
+- Live configuration rows covering display options, theme, notifications,
+  Keeper, and **Web remote** (`remote.md` "Desktop TUI").
 - **Quota providers** lists one row per provider in
   `display.quota_provider_order`. `Enter`/`Space` toggles the provider; `J` and
   `K` move it one place down or up and write the new order through
@@ -143,7 +138,7 @@ Theme, table layout and truncation follow `tui-theme.md` and
 `q`/`Ctrl+C` quit; `←`/`→`/`h`/`l`/`Tab`/`Shift+Tab` switch tabs (except on
 Keeper, where `Tab`/`Shift+Tab` move between agent cards), and left-clicking a
 tab or a range preset (`1 today`..`6 custom`) selects it; `j`/`k` move; `s` agent filter; `b` theme; `r` refresh; `?` toggles
-the 0.6.16 help overlay listing the current page's keys. `Esc` closes a detail,
+the help overlay listing the current page's keys. `Esc` closes a detail,
 the overlay or the help, and never quits.
 
 On Overview, Models and Daily:

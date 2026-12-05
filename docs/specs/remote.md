@@ -140,16 +140,12 @@ The phone may change exactly these keys, each checked against its own rule:
 | `keeper.agents.<agent>.daily_wakeup_time` | `HH:MM`, 00:00–23:59 |
 | `keeper.agents.agy.weekly_all_groups` | boolean |
 
-Wakeup time and Antigravity all-groups are new on the phone (the TUI edits
-them only through the config file and a global setting); the rules above are
-their validation.
-
-It may never change a value that names a program, a file or a prompt:
-`keeper.agents.*.command`, `keeper.agents.*.prompt` and `providers.*.path` are
-refused with 400, as is any key or value not in the table. A request is
-validated whole before anything is written: one refused entry refuses the
-request and leaves `config.toml` byte-identical. A phone that could set the
-Keeper's command could run any program on the computer.
+It may never change any key naming a program, file, or prompt: any key ending
+in `.command`, `.prompt`, or `.path` is refused with 400, as is any key or
+value not in the table. A request is validated whole before anything is
+written: one refused entry refuses the request and leaves `config.toml`
+byte-identical. A phone that could set the Keeper's command could run any
+program on the computer.
 
 Writes go to `config.toml` as it is on disk, the way the Settings tab writes,
 and an invalid file on disk refuses the write instead of overwriting it.
@@ -164,8 +160,7 @@ appear in the log.
 
 ## Network access
 
-Default ports: local HTTP `4120`, Tailscale HTTPS `8444`. They differ from the
-earlier companion app's `4100`/`8443` so both can run.
+Default ports: local HTTP `4120`, Tailscale HTTPS `8444`.
 
 Startup resolves one access mode, in this order:
 
@@ -208,7 +203,7 @@ on shutdown):
 `--no-tailscale` skips 1 and 2. `--lan` skips 1 and 2 as well (it never
 configures Tailscale Serve), binds all interfaces, prints the LAN URL, and
 warns that LAN traffic is unencrypted. TokenPulse never terminates TLS itself.
-A test run (`go-rewrite.md`) uses its own ports and never configures or
+A test run (`runtime.md`) uses its own ports and never configures or
 changes a Tailscale Serve mapping on a production port.
 
 Requests are accepted only with a `Host` naming localhost, `127.0.0.1`, the
@@ -266,96 +261,63 @@ and a QR code of it, the access mode, and any recovery command.
 
 ## Web app
 
-A mobile-first single-page app under `web/` (Solid + TypeScript + Vite),
-built into the binary at build time; `serve --web-dir <dir>` serves a directory from disk for
-development. The embedded directory always contains a committed placeholder
-page saying the frontend was not built, which the web build replaces, so a
+A mobile-first single-page app under `web/` (Solid + TypeScript + Vite), built
+into the binary at build time; `serve --web-dir <dir>` serves from disk for
+development. `web/dist/index.html` stays committed as a placeholder page so a
 plain `go build` without Node succeeds and the API works unchanged.
 
 ### Mobile PWA shell
 
-The document does not declare `apple-mobile-web-app-status-bar-style`: an
-installed iOS Home Screen app starts below an opaque status bar in the page's
-color, so the system does not blur content scrolling under it.
-`viewport-fit=cover` stays in the viewport meta, safe areas use
-`env(safe-area-inset-*)`, and the initial `theme-color` follows the light or
-dark palette background.
-
-The manifest requests `portrait`, and an installed Android app also calls
-`screen.orientation.lock("portrait")` on start where the browser allows it.
-iOS supports neither, so an iPhone keeps rotating and its landscape layout
-stays usable; TokenPulse does not block it.
-
-The window never scrolls. `html`, `body` and `#root` are fixed to the layout
-viewport with `overflow: hidden`; a page fills that viewport with a fixed
-frame, and only its inner scroll area scrolls. The page's bottom safe-area
-padding lives inside that scroll area. In standalone mode the bottom tab bar's
-background fills the bottom safe area while its controls stay above the home
-indicator. The refresh action is a floating accent button above the tab bar;
-it hides and returns with the bar while the page scrolls. The layout uses no
-`100dvh`/`100lvh`: on iOS 26 those units can
-include the status-bar height and leave a fixed empty band under the bottom
-controls.
-
-While a text field has focus, the page is sized and placed to the visual
-viewport, so the header stays visible and the page's content stays above the
-keyboard; with no text field focused the visual-viewport readings are ignored
-and the window stays at scroll position 0. iOS reads the status-bar style when
-the app is added to the Home Screen, so an already installed app picks up a
-change only after it is removed and added again.
-
-The Usage and Quota pages are a component-by-component port of the reference
-mobile design, not a reinterpretation: layout, spacing, type scale, color
-tokens, heatmap shapes, bottom sheets, skeleton and error states, and visible
-wording follow that design. The Usage page opens on `today`. In a period the
-list card has one `By date | By model` segmented switch; date and model are not
-two separate entries. The heatmap keeps its three shapes (`strip`,
-`week-rows`, `week-columns`), the 24 px `week-columns` cells, Monday-only date
-labels, opening at the newest week, drag scrolling and no zoom.
-
-The app shell is the bottom tab bar Usage, Quota, Keeper and Settings, with
-safe-area padding at the bottom and centered at 520 px on wide screens. The bar
-owns page switching, so the pages carry no top `Quota | Usage` switch, no
-back button and no large repeated title; Usage and Quota open with a compact
-scanned/refreshed line and the refresh button inside the scroll area.
-
-The app knows all seven agents (`claude`, `codex`, `copilot`, `gemini`,
-`opencode`, `pi`, `agy`) with a name and color each, and shows those the
-server lists as enabled.
-
-- **Pages**: Usage (`usage-report.md` presentation: range presets with custom
-  dates, KPI cards with comparison in periods, heatmap with active/current/
-  longest streaks and a five-step legend, date/model list of 10 rows expanding
-  by 20, day and model sheets, agent filter, Token/Cost switch), Quota
-  (`quota.md`: per provider card with plan and account per `account_display`,
-  ordered windows with bar, pace, reset time, credits, extra usage, error next
-  to the last snapshot), Keeper (status, toggles, manual ping, recent
-  executions), Settings (the editable settings, theme, language, push).
-  Keeper and pairing have no counterpart in the reference design and use the
-  same components and tokens. Settings presents the quota providers as one
-  ordered list: each row has a drag handle and an enable switch, dragging from
-  the handle saves the order, and the switch saves independently.
-- The page header is the compact status line (last scan/refresh time) and the
-  refresh button, not a second title.
-- A phone that has paired before renders the app shell without waiting for the
-  API: a stored pairing marker decides this, the bottom tab bar and the selected
-  page's skeleton appear before `/api/state` resolves, and the pairing page
-  appears only after a 401 or when no marker exists. The first screen starts
-  `/api/state`, the `today` usage report, and `/api/quota` together instead of
-  waiting for one another. The skeleton carries no usage values, quota values,
-  or timestamps from a previous session; every value appears only from the
-  fresh response, so a delayed request never shows stale or wrong data. A 401
-  clears the marker and returns to pairing; a transient failure keeps the shell
-  and its skeleton visible instead of returning to pairing. The service worker
-  remains push-only and caches no API data, and the document carries no
-  pre-rendered shell.
-- Pages update silently on `usage_updated` / `quota_updated`; the socket
-  reconnects with backoff, and failed or unloaded data is re-requested once it
-  is back. A failed load shows the error with a retry button, never an endless
-  spinner.
-- Light, dark and system themes, chosen on the phone and stored in the
-  browser. Chinese and English, following the browser language.
-- A web app manifest and icons make it installable.
+- **iOS status bar and safe areas**: the document omits
+  `apple-mobile-web-app-status-bar-style` so an installed iOS Home Screen app
+  starts below an opaque status bar in the page background color.
+  `viewport-fit=cover` stays in the viewport meta, safe areas use
+  `env(safe-area-inset-*)`, and `theme-color` tracks the active light/dark
+  background.
+- **Orientation**: the manifest requests `portrait`, and installed Android
+  builds call `screen.orientation.lock("portrait")` where permitted; iOS
+  landscape remains usable.
+- **Fixed viewport**: `html`, `body`, and `#root` fill the layout viewport with
+  `overflow: hidden` (no `100dvh`/`100lvh`, avoiding iOS status-bar gaps). Only
+  each page's inner scroll container scrolls and holds the bottom safe-area
+  padding. In standalone mode the bottom tab bar background fills the bottom
+  safe area while its controls stay above the home indicator. The floating
+  refresh button hides and returns with the tab bar while scrolling. While a
+  text field has focus, the page sizes to the visual viewport so the header and
+  content stay above the keyboard.
+- **Navigation and layout**: a bottom tab bar switches between **Usage**,
+  **Quota**, **Keeper**, and **Settings**, centered at 520 px on wide screens.
+  Pages use a compact status header (last scan/refresh time and refresh button)
+  instead of a large repeated title. All seven agents (`claude`, `codex`,
+  `copilot`, `gemini`, `opencode`, `pi`, `agy`) have dedicated names and
+  colors; the UI shows those enabled by the server.
+- **Pages**:
+  - **Usage** (`usage-report.md`): opens on `today`; range presets with custom
+    dates, KPI cards with period comparison, adaptive heatmap (`strip`,
+    `week-rows`, `week-columns` with 24 px cells, Monday labels, drag scroll,
+    no zoom, streaks, five-step legend), a single `By date | By model` switch
+    (10 rows expanding by 20), day and model sheets, agent filter, and
+    Token/Cost toggle.
+  - **Quota** (`quota.md`): per-provider cards in `display.quota_provider_order`
+    with plan/account per `account_display`, ordered windows with bar/pace/reset
+    time, credits, extra usage, and error beside the last snapshot.
+  - **Keeper**: master switch, per-agent toggles, wakeup times, manual ping,
+    and newest-first executions.
+  - **Settings**: phone-editable settings, drag-to-reorder + enable switches
+    for quota providers, light/dark/system theme (stored in browser),
+    Chinese/English locale (following browser language), and Web Push controls.
+- **Startup and live updates**: a previously paired device (marked in browser
+  storage) renders the tab shell and page skeleton immediately while firing
+  `/api/state`, `today` usage, and `/api/quota` in parallel. Skeletons show no
+  values or timestamps from earlier sessions; data fills only from fresh
+  responses. A 401 clears the marker and returns to pairing; transient errors
+  keep the shell visible with a retry action. Live updates arrive over
+  WebSocket (`usage_updated`, `quota_updated`, `keeper_updated`,
+  `settings_updated`, `quota_recovered`) with backoff reconnect and automatic
+  catch-up.
+- **Installability**: a web app manifest and icons support Home Screen
+  installation; the service worker handles push notifications only and caches
+  no API data.
 
 ## Manual lifecycle
 

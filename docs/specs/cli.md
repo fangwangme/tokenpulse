@@ -73,8 +73,8 @@ Counts use comma grouping; costs use the compact money format in
 
 ## JSON
 
-`{ "usage": UsageSummary, "quota": [QuotaSnapshot] }`. `UsageSummary` keeps the
-0.6.x snake_case shape: `total_cost`, `total_tokens`, `message_count`,
+`{ "usage": UsageSummary, "quota": [QuotaSnapshot] }`. `UsageSummary` uses
+snake_case fields: `total_cost`, `total_tokens`, `message_count`,
 `session_count`, `active_days`, `avg_daily_cost`, `max_daily_cost`,
 `avg_daily_tokens`, `max_daily_tokens`, `daily`, `weekly`, `monthly`,
 `by_provider`, `by_model`. Each daily row has `date`, token fields, `cost`,

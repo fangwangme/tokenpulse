@@ -9,9 +9,7 @@ call the same report functions.
 ## Dimensions
 
 Usage is looked at by **date** and by **model**. The agent is a filter, never a
-dimension: there is no per-agent table. An earlier design had separate
-overview, daily and activity views; all three were date trends and were
-replaced by this one model.
+dimension: there is no per-agent table.
 
 ## Presets and ranges
 
