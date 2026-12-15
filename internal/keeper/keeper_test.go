@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -43,6 +44,67 @@ func TestEngineConcurrentStateAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestAntigravityGroupModelSelection(t *testing.T) {
+	dataDir := t.TempDir()
+	binDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyScript := `#!/bin/sh
+cat <<'MODELS'
+gemini-4-carbon-low	Gemini 4 Carbon (Low)
+gemini-4-hydrogen-low	Gemini 4 Hydrogen (Low)
+gemini-4-neon-low	Gemini 4 Neon (Low)
+claude-sonnet-5-5-low	Claude Sonnet 5.5 (Low)
+claude-fable-5-5-low	Claude Fable 5.5 (Low)
+gpt-6-1-sol-low	GPT 6.1 Sol (Low)
+gpt-6-1-terra-low	GPT 6.1 Terra (Low)
+MODELS
+`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	prices := `{"schemaVersion":1,"entries":{
+		"gemini-4-carbon":{"output":20},
+		"gemini-4-hydrogen":{"output":7.5},
+		"gemini-4-neon":{"output":15},
+		"claude-sonnet-5-5":{"output":10},
+		"claude-fable-5-5":{"output":30},
+		"gpt-6-1-sol":{"output":10},
+		"gpt-6-1-terra":{"output":5}
+	}}`
+	if err := os.WriteFile(filepath.Join(dataDir, "pricing-cache.json"), []byte(prices), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default().Keeper
+	agentCfg := cfg.Agents["antigravity"]
+	agentCfg.Command = "true --model {model}"
+	cfg.Agents["antigravity"] = agentCfg
+	engine := NewEngine(cfg, filepath.Join(dataDir, "keeper_state.json"))
+	engine.DataDir = dataDir
+	engine.History = nil
+
+	groups := []string{"Gemini", "Claude", "GPT"}
+	for _, tc := range []struct {
+		group string
+		want  string
+	}{
+		{"Gemini", "gemini-4-hydrogen-low"},
+		{"Claude", "claude-sonnet-5-5-low"},
+		{"GPT", "gpt-6-1-terra-low"},
+	} {
+		record := engine.Execute(Request{
+			Agent: "antigravity", Key: "antigravity:" + tc.group, Trigger: TriggerManual,
+			Config: agentCfg, Group: tc.group, Groups: groups,
+		})
+		if !record.Success || record.Model != tc.want {
+			t.Errorf("group %s resolved %q success=%v, want %q", tc.group, record.Model, record.Success, tc.want)
+		}
+	}
 }
 
 func TestInFlightAgentIncludesQuotaGroups(t *testing.T) {

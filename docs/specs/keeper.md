@@ -6,10 +6,32 @@ wakeup at a configured time, a weekly ping after a weekly quota window
 resets, and a manual ping (`p` on the Keeper tab). Every ping spends real
 quota, so the master switch `keeper_engine` defaults to off.
 
+## Model resolution
+
 Model resolution is fail-fast: a model that cannot be resolved fails the
 ping, and is recorded as a failed execution in `keeper_executions`. There is no
 hardcoded fallback model, because a stale default would silently ping a retired
 model.
+
+- **Claude** picks the newest Haiku model from Claude's local model catalog.
+- **Codex** picks the newest Luna model from Codex's local model cache.
+- **Antigravity** reads the models reported by `agy models` for a quota group.
+  A model belongs to the group whose slug (the group name lowercased with
+  whitespace runs replaced by `-`) is the longest prefix of the model id.
+  - **Gemini-family candidates** (model ids beginning with `gemini-`) rank by
+    output price from the pricing catalog, lowest first; unpriced models rank
+    after priced models. Ties use the newest version, then the lowest thinking
+    level (`-low`, no suffix, `-medium`, `-high`, `-xhigh`), then the model id.
+  - **Non-Gemini candidates** rank by the saved model-family priority:
+    Claude families **Haiku → Sonnet → Opus → Fable**, and OpenAI/Codex
+    families **Luna → Terra → Sol → Astra**. A family absent from the available
+    candidates is skipped, so the cheapest available family wins (for example,
+    a Claude group without Haiku picks Sonnet). Models matching no known family
+    rank after known families by output price. Ties use the newest version, then
+    the lowest thinking level, then the model id.
+- A ping with no group (the Antigravity daily wakeup) uses the same
+  Gemini-family ordering over the Gemini models in the local alias history.
+- The 5h daily wakeup for Claude and Codex uses the agent's regular resolver.
 
 ## Execution safety & daily retries
 
@@ -119,28 +141,11 @@ model.
 
 ### Model per group
 
-- **Primary group** (and the no-group target): the agent's regular
-  resolver, the newest Gemini Flash Low from the local alias history.
-- **Every other group**: chosen when the ping fires, from the output of
-  `agy models`. Each line of that output is `<model id>\t<label>`; lines
-  that do not have this shape are ignored.
-  - A model belongs to the group whose slug is the longest prefix of the
-    model id among the snapshot's groups. The slug is the group name
-    lowercased, with whitespace runs replaced by `-` (`Gemini 4 Argon` →
-    `gemini-4-argon`). So Argon models never count as `Gemini` models while
-    an Argon group exists.
-  - Candidates are ranked by:
-    1. the cheapest tier: an id containing `flash`, `haiku` or `lite`
-       comes first, an id containing `opus` comes last, and everything else
-       is in between;
-    2. the newest version, comparing the numeric runs in the id;
-    3. the lowest thinking level: `-low` first, then no level suffix, then
-       `-medium`, then `-high`.
-  - For example, `Claude` resolves to `claude-sonnet-5-5-low` and
-    `Gemini 4 Argon` resolves to `gemini-4-argon-low`. `gpt-oss-*` is not a
-    candidate for `Claude`, because it does not match the `claude` slug.
-  - If `agy models` cannot run or exits with an error, or no model matches
-    the group, the ping fails with that reason. No other model is tried.
+Every target resolves its model when the ping fires using "Model resolution".
+Each line of `agy models` output is `<model id>\t<label>`; lines that do not
+have this shape are ignored. If `agy models` cannot run or exits with an
+error, or no model matches the group, the ping fails with that reason. No
+other model is tried.
 
 ### Keeper card
 
