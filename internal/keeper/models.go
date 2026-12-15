@@ -20,8 +20,6 @@ var (
 	openAIFamilyPriority = []string{"luna", "terra", "sol", "astra"}
 )
 
-// ResolveCheapestModel finds the newest cheap model an agent CLI accepts from
-// its local catalogs. There is deliberately no fallback.
 func ResolveCheapestModel(agent, dataDir string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -217,13 +215,7 @@ func betterGeminiModel(a, b string, prices map[string]float64) bool {
 	if better := betterByPrice(a, b, prices); better != 0 {
 		return better > 0
 	}
-	if cmp := compareVersions(versionNumbers(a), versionNumbers(b)); cmp != 0 {
-		return cmp > 0
-	}
-	if thinkingRank(a) != thinkingRank(b) {
-		return thinkingRank(a) < thinkingRank(b)
-	}
-	return a < b
+	return betterTieBreak(a, b)
 }
 
 func betterFamilyModel(a, b string, prices map[string]float64) bool {
@@ -240,6 +232,10 @@ func betterFamilyModel(a, b string, prices map[string]float64) bool {
 			return better > 0
 		}
 	}
+	return betterTieBreak(a, b)
+}
+
+func betterTieBreak(a, b string) bool {
 	if cmp := compareVersions(versionNumbers(a), versionNumbers(b)); cmp != 0 {
 		return cmp > 0
 	}

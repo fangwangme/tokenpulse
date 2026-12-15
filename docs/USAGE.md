@@ -257,8 +257,10 @@ reset.
 Because every ping spends real quota, the engine ships **disabled**. Enable it
 in the Keeper or Settings tab, then opt in per agent. Wakeup times, prompts, and
 command templates live under `[keeper]` in `config.toml`; Keeper resolves the
-cheapest active model per agent from local catalogs when a ping runs (and for
-non-primary Antigravity groups via `agy models`).
+active model when a ping runs: Claude picks the newest Haiku, Codex the newest
+Luna, and Antigravity chooses the lowest output-priced Gemini model or the
+cheapest available third-party family for each quota group from local catalogs
+and `agy models`.
 The Keeper tab shows the newest 20 runs; full history stays in `tokenpulse.db`.
 
 ## Data Sources & Model

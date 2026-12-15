@@ -467,7 +467,6 @@ func TestKeeperResolvesAntigravityPricingFromDataDir(t *testing.T) {
 cat <<'MODELS'
 gemini-4-carbon-low	Gemini 4 Carbon (Low)
 gemini-4-hydrogen-low	Gemini 4 Hydrogen (Low)
-gemini-4-neon-low	Gemini 4 Neon (Low)
 MODELS
 `
 	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyScript), 0o755); err != nil {
@@ -476,8 +475,7 @@ MODELS
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	prices := `{"schemaVersion":1,"entries":{
 		"gemini-4-carbon":{"output":20},
-		"gemini-4-hydrogen":{"output":7.5},
-		"gemini-4-neon":{"output":15}
+		"gemini-4-hydrogen":{"output":7.5}
 	}}`
 	if err := os.WriteFile(filepath.Join(dataDir, "pricing-cache.json"), []byte(prices), 0o644); err != nil {
 		t.Fatal(err)

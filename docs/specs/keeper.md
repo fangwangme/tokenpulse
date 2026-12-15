@@ -136,16 +136,16 @@ either way neither replays nor double-fires a ping.
 The manual ping follows the same setting: one ping for the primary group,
 or one ping per group.
 
-The 5h daily wakeup is not affected and always pings the primary group's
-model.
+The 5h daily wakeup is not affected by this setting and always pings the
+primary group's model.
 
 ### Model per group
 
-Every target resolves its model when the ping fires using "Model resolution".
-Each line of `agy models` output is `<model id>\t<label>`; lines that do not
-have this shape are ignored. If `agy models` cannot run or exits with an
-error, or no model matches the group, the ping fails with that reason. No
-other model is tried.
+Every Antigravity target resolves its model when the ping fires using
+"Model resolution". Each line of `agy models` output is
+`<model id>\t<label>`; lines that do not have this shape are ignored. If
+`agy models` cannot run or exits with an error, or no model matches the group,
+the ping fails with that reason. No other model is tried.
 
 ### Keeper card
 
