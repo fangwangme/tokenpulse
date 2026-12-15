@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fangwangme/tokenpulse/internal/config"
+	"github.com/fangwangme/tokenpulse/internal/keeper"
 	"github.com/fangwangme/tokenpulse/internal/provider"
 	"github.com/fangwangme/tokenpulse/internal/quota"
 	"github.com/fangwangme/tokenpulse/internal/scan"
@@ -452,6 +453,61 @@ func TestStopWaitsForInFlightRepriceAndRejectsAfterStop(t *testing.T) {
 	}
 	if _, err := rt.UpdateSettings(func(*config.Config) error { return nil }, false); err == nil || err.Error() != "runtime is stopping" {
 		t.Fatalf("UpdateSettings after Stop = %v, want runtime is stopping", err)
+	}
+}
+
+func TestKeeperResolvesAntigravityPricingFromDataDir(t *testing.T) {
+	dataDir := t.TempDir()
+	configDir := t.TempDir()
+	binDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyScript := `#!/bin/sh
+cat <<'MODELS'
+gemini-4-carbon-low	Gemini 4 Carbon (Low)
+gemini-4-hydrogen-low	Gemini 4 Hydrogen (Low)
+MODELS
+`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	prices := `{"schemaVersion":1,"entries":{
+		"gemini-4-carbon":{"output":20},
+		"gemini-4-hydrogen":{"output":7.5}
+	}}`
+	if err := os.WriteFile(filepath.Join(dataDir, "pricing-cache.json"), []byte(prices), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TOKENPULSE_DATA_DIR", dataDir)
+	t.Setenv("TOKENPULSE_CONFIG_PATH", filepath.Join(configDir, "config.toml"))
+	manager, err := config.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	agentCfg := cfg.Keeper.Agents["antigravity"]
+	agentCfg.Command = "true --model {model}"
+	cfg.Keeper.Agents["antigravity"] = agentCfg
+	if err := manager.Save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	scanner, err := scan.New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := New(dataDir, manager, scanner, "standalone", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := rt.Keeper.Execute(keeper.Request{
+		Agent: "antigravity", Key: "antigravity", Trigger: keeper.TriggerManual,
+		Config: agentCfg, Group: "Gemini", Groups: []string{"Gemini"},
+	})
+	if !record.Success || record.Model != "gemini-4-hydrogen-low" {
+		t.Fatalf("resolved %q success=%v, want gemini-4-hydrogen-low", record.Model, record.Success)
 	}
 }
 

@@ -11,10 +11,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fangwangme/tokenpulse/internal/modelid"
 )
 
-// ResolveCheapestModel finds the newest cheap model an agent CLI accepts from
-// its local catalogs. There is deliberately no fallback.
+var (
+	claudeFamilyPriority = []string{"haiku", "sonnet", "opus", "fable"}
+	openAIFamilyPriority = []string{"luna", "terra", "sol", "astra"}
+)
+
 func ResolveCheapestModel(agent, dataDir string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -26,7 +31,7 @@ func ResolveCheapestModel(agent, dataDir string) (string, error) {
 	case "codex":
 		return resolveCodex(filepath.Join(home, ".codex", "models_cache.json"))
 	case "antigravity":
-		return resolveAntigravity(filepath.Join(dataDir, "antigravity-cache", "model-aliases.json"))
+		return resolveAntigravity(filepath.Join(dataDir, "antigravity-cache", "model-aliases.json"), dataDir)
 	default:
 		return "", fmt.Errorf("no model catalog for Keeper agent '%s'", agent)
 	}
@@ -72,7 +77,7 @@ func resolveClaude(dir string) (string, error) {
 			continue
 		}
 		id := stringField(model, "id")
-		if strings.Contains(id, "haiku") {
+		if rank, ok := modelFamilyRank(id, claudeFamilyPriority); ok && rank == 0 {
 			ids = append(ids, id)
 		}
 	}
@@ -101,7 +106,7 @@ func resolveCodex(file string) (string, error) {
 			continue
 		}
 		slug := stringField(model, "slug")
-		if strings.Contains(slug, "luna") {
+		if rank, ok := modelFamilyRank(slug, openAIFamilyPriority); ok && rank == 0 {
 			ids = append(ids, slug)
 		}
 	}
@@ -111,7 +116,7 @@ func resolveCodex(file string) (string, error) {
 	return "", fmt.Errorf("no active Luna model in '%s'", file)
 }
 
-func resolveAntigravity(file string) (string, error) {
+func resolveAntigravity(file, dataDir string) (string, error) {
 	value, err := readJSON(file)
 	if err != nil {
 		return "", err
@@ -120,18 +125,22 @@ func resolveAntigravity(file string) (string, error) {
 	if aliases == nil {
 		return "", fmt.Errorf("no alias map in '%s'", file)
 	}
-	var ids []string
+	prices := loadModelPrices(dataDir)
+	var best string
 	for _, raw := range aliases {
 		alias, _ := raw.(map[string]any)
-		label := stringField(alias, "label")
-		if id := antigravityCLIModelID(label); id != "" && strings.Contains(id, "flash") && strings.HasSuffix(id, "-low") {
-			ids = append(ids, id)
+		id := antigravityCLIModelID(stringField(alias, "label"))
+		if !isGeminiModel(id) {
+			continue
+		}
+		if best == "" || betterGeminiModel(id, best, prices) {
+			best = id
 		}
 	}
-	if id := newestVersion(ids); id != "" {
-		return id, nil
+	if best != "" {
+		return best, nil
 	}
-	return "", fmt.Errorf("no Flash (Low) model in '%s'", file)
+	return "", fmt.Errorf("no Gemini model in '%s'", file)
 }
 
 func antigravityCLIModelID(label string) string {
@@ -143,9 +152,7 @@ func antigravityCLIModelID(label string) string {
 	return strings.Join(fields, "-")
 }
 
-// ResolveAntigravityGroupModel picks a non-primary group's model from what
-// `agy models` lists now.
-func ResolveAntigravityGroupModel(group string, groups []string) (string, error) {
+func ResolveAntigravityGroupModel(group string, groups []string, dataDir string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "agy", "models")
@@ -157,12 +164,10 @@ func ResolveAntigravityGroupModel(group string, groups []string) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("failed to run `agy models`: %w", err)
 	}
-	return SelectAntigravityGroupModel(string(out), group, groups)
+	return SelectAntigravityGroupModel(string(out), group, groups, loadModelPrices(dataDir))
 }
 
-// SelectAntigravityGroupModel picks the cheapest tier, then newest version,
-// then lowest thinking level among models of the group's slug.
-func SelectAntigravityGroupModel(output, group string, groups []string) (string, error) {
+func SelectAntigravityGroupModel(output, group string, groups []string, prices map[string]float64) (string, error) {
 	slug := groupSlug(group)
 	slugs := make([]string, 0, len(groups)+1)
 	for _, g := range groups {
@@ -189,17 +194,48 @@ func SelectAntigravityGroupModel(output, group string, groups []string) (string,
 	}
 	best := candidates[0]
 	for _, candidate := range candidates[1:] {
-		if betterGroupModel(candidate, best) {
+		if betterGroupModel(candidate, best, prices) {
 			best = candidate
 		}
 	}
 	return best, nil
 }
 
-func betterGroupModel(a, b string) bool {
-	if modelTier(a) != modelTier(b) {
-		return modelTier(a) < modelTier(b)
+func betterGroupModel(a, b string, prices map[string]float64) bool {
+	if isGeminiModel(a) && isGeminiModel(b) {
+		return betterGeminiModel(a, b, prices)
 	}
+	if !isGeminiModel(a) && !isGeminiModel(b) {
+		return betterFamilyModel(a, b, prices)
+	}
+	return a < b
+}
+
+func betterGeminiModel(a, b string, prices map[string]float64) bool {
+	if better := betterByPrice(a, b, prices); better != 0 {
+		return better > 0
+	}
+	return betterTieBreak(a, b)
+}
+
+func betterFamilyModel(a, b string, prices map[string]float64) bool {
+	aRank, aKnown := familyRank(a)
+	bRank, bKnown := familyRank(b)
+	if aKnown != bKnown {
+		return aKnown
+	}
+	if aKnown && aRank != bRank {
+		return aRank < bRank
+	}
+	if !aKnown {
+		if better := betterByPrice(a, b, prices); better != 0 {
+			return better > 0
+		}
+	}
+	return betterTieBreak(a, b)
+}
+
+func betterTieBreak(a, b string) bool {
 	if cmp := compareVersions(versionNumbers(a), versionNumbers(b)); cmp != 0 {
 		return cmp > 0
 	}
@@ -207,6 +243,76 @@ func betterGroupModel(a, b string) bool {
 		return thinkingRank(a) < thinkingRank(b)
 	}
 	return a < b
+}
+
+func betterByPrice(a, b string, prices map[string]float64) int {
+	aPrice, aOK := modelOutputPrice(a, prices)
+	bPrice, bOK := modelOutputPrice(b, prices)
+	if aOK != bOK {
+		if aOK {
+			return 1
+		}
+		return -1
+	}
+	if !aOK || aPrice == bPrice {
+		return 0
+	}
+	if aPrice < bPrice {
+		return 1
+	}
+	return -1
+}
+
+func modelOutputPrice(id string, prices map[string]float64) (float64, bool) {
+	price, ok := prices[modelid.Canonical(id)]
+	return price, ok
+}
+
+type pricingCache struct {
+	Entries map[string]struct {
+		Output float64 `json:"output"`
+	} `json:"entries"`
+}
+
+func loadModelPrices(dataDir string) map[string]float64 {
+	prices := map[string]float64{}
+	content, err := os.ReadFile(filepath.Join(dataDir, "pricing-cache.json"))
+	if err != nil {
+		return prices
+	}
+	var cache pricingCache
+	if json.Unmarshal(content, &cache) != nil {
+		return prices
+	}
+	for model, entry := range cache.Entries {
+		prices[model] = entry.Output
+	}
+	return prices
+}
+
+func isGeminiModel(id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "gemini-")
+}
+
+func modelFamilyRank(id string, families []string) (int, bool) {
+	tokens := strings.FieldsFunc(strings.ToLower(id), func(r rune) bool {
+		return r < 'a' || r > 'z'
+	})
+	for rank, family := range families {
+		for _, token := range tokens {
+			if token == family {
+				return rank, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func familyRank(id string) (int, bool) {
+	if rank, ok := modelFamilyRank(id, claudeFamilyPriority); ok {
+		return rank, true
+	}
+	return modelFamilyRank(id, openAIFamilyPriority)
 }
 
 func groupSlug(group string) string {
@@ -234,18 +340,6 @@ func owningSlug(id string, slugs []string) string {
 	return best
 }
 
-func modelTier(id string) int {
-	for _, tier := range []string{"flash", "haiku", "lite"} {
-		if strings.Contains(id, tier) {
-			return 0
-		}
-	}
-	if strings.Contains(id, "opus") {
-		return 2
-	}
-	return 1
-}
-
 func thinkingRank(id string) int {
 	switch {
 	case strings.HasSuffix(id, "-low"):
@@ -254,6 +348,8 @@ func thinkingRank(id string) int {
 		return 2
 	case strings.HasSuffix(id, "-high"):
 		return 3
+	case strings.HasSuffix(id, "-xhigh"):
+		return 4
 	default:
 		return 1
 	}
