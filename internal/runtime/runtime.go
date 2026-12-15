@@ -130,6 +130,8 @@ func New(dataDir string, manager *config.Manager, scanner *scan.Scanner, managed
 	if scanner != nil && logger != nil && scanner.Logger == nil {
 		scanner.Logger = logger
 	}
+	keeperEngine := keeper.NewEngine(cfg.Keeper, manager.KeeperStatePath())
+	keeperEngine.DataDir = dataDir
 	return &Runtime{
 		DataDir:        dataDir,
 		lastGoodConfig: cfg,
@@ -138,7 +140,7 @@ func New(dataDir string, manager *config.Manager, scanner *scan.Scanner, managed
 		Report:         scanner.Report,
 		Pricing:        scanner.Pricing,
 		Cache:          quota.NewCache(dataDir),
-		Keeper:         keeper.NewEngine(cfg.Keeper, manager.KeeperStatePath()),
+		Keeper:         keeperEngine,
 		Events:         NewBus(),
 		ManagedBy:      managedBy,
 		Logger:         logger,

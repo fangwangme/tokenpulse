@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Keeper model selection**: Antigravity Gemini pings choose the lowest output-price model from the pricing catalog (with newest version and lowest thinking level breaking ties), Antigravity Claude and OpenAI groups follow saved family priorities (Haiku → Sonnet → Opus → Fable; Luna → Terra → Sol → Astra), and the legacy Flash/Low alias filter and generic tier heuristic are removed.
 
+### Fixed
+- **Keeper Antigravity pricing**: grouped weekly pings read `pricing-cache.json` from the data directory even when `config.toml` lives elsewhere.
+
 ## [0.8.9] - 2026-12-05
 
 ### Fixed

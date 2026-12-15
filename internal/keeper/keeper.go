@@ -558,15 +558,11 @@ func (e *Engine) Execute(request Request) ExecutionRecord {
 	if !strings.Contains(request.Config.Command, "{model}") {
 		model = "custom"
 	} else if model == "" {
-		directory := e.DataDir
-		if e.History != nil && e.History.Path != "" {
-			directory = filepath.Dir(e.History.Path)
-		}
 		var err error
 		if request.Group != "" {
-			model, err = ResolveAntigravityGroupModel(request.Group, request.Groups, directory)
+			model, err = ResolveAntigravityGroupModel(request.Group, request.Groups, e.DataDir)
 		} else {
-			model, err = ResolveCheapestModel(request.Agent, directory)
+			model, err = ResolveCheapestModel(request.Agent, e.DataDir)
 		}
 		if err != nil {
 			command := FormatCommand(request.Config.Command, "unresolved", request.Config.Prompt)
