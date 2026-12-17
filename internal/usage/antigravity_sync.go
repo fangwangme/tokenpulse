@@ -724,13 +724,17 @@ type antigravityWorkItem struct {
 }
 
 func discoverLocalConversationIDs(home string) []localConversationID {
-	dirs := []struct {
+	type localDir struct {
 		path    string
 		runtime antigravityRuntime
-	}{
+	}
+	dirs := []localDir{
 		{filepath.Join(home, ".gemini", "antigravity", "conversations"), agyDesktop},
 		{filepath.Join(home, ".gemini", "antigravity-ide", "conversations"), agyIDE},
 		{filepath.Join(home, ".gemini", "antigravity-cli", "conversations"), agyCLI},
+	}
+	for _, dir := range antigravityOrcaConversationDirs(home) {
+		dirs = append(dirs, localDir{dir, agyCLI})
 	}
 	var ids []localConversationID
 	for _, dir := range dirs {

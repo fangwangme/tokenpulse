@@ -620,12 +620,24 @@ func readLocalConversationUsage(db *sql.DB) []struct {
 	return records
 }
 
+func antigravityOrcaConversationDirs(home string) []string {
+	matches, err := filepath.Glob(filepath.Join(home, ".config", "orca", "agy-sessions", "*", "conversations"))
+	if err != nil {
+		return nil
+	}
+	return matches
+}
+
 func antigravityLocalConversationDirs(home string) [][2]any {
 	gemini := filepath.Join(home, ".gemini")
-	return [][2]any{
+	dirs := [][2]any{
 		{filepath.Join(gemini, "antigravity-cli", "conversations"), "antigravity-cli"},
 		{filepath.Join(gemini, "antigravity", "conversations"), "antigravity-desktop"},
 	}
+	for _, dir := range antigravityOrcaConversationDirs(home) {
+		dirs = append(dirs, [2]any{dir, "antigravity-cli"})
+	}
+	return dirs
 }
 
 func localConversationModifiedMs(path string) (int64, bool) {
