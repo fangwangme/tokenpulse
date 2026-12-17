@@ -148,8 +148,12 @@ Cache: `antigravity-cache/cache.db` in the data directory, with `sessions`
 
 Local conversations: SQLite databases of at least 20 characters under
 `~/.gemini/antigravity/conversations` (Desktop),
-`~/.gemini/antigravity-ide/conversations` (IDE), and
-`~/.gemini/antigravity-cli/conversations` (CLI). Each `gen_metadata.data` blob
+`~/.gemini/antigravity-ide/conversations` (IDE),
+`~/.gemini/antigravity-cli/conversations` (CLI), and each Orca ACP session's
+isolated app data directory `~/.config/orca/agy-sessions/*/conversations`
+(CLI). Orca conversations are read as the CLI runtime and share the
+`antigravity-cli` client identity with regular CLI conversations; no separate
+source or deduplication key is introduced. Each `gen_metadata.data` blob
 is decoded as protobuf: outer field 4 request UUID, field 1 payload; payload
 field 4 usage (`.2` input, `.3` total output, `.5` cache read, `.9` thinking,
 `.10` response output, `.11` response id), field 19 served name, field 20
