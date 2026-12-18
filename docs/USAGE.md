@@ -272,7 +272,7 @@ The Keeper tab shows the newest 20 runs; full history stays in `tokenpulse.db`.
 | Claude Code | `~/.claude/projects/` / `~/.claude/transcripts/` | ✅ |
 | Codex | `~/.codex/sessions/` | ✅ |
 | OpenCode | `${XDG_DATA_HOME:-~/.local/share}/opencode/` (1.x/2.x or `OPENCODE_DB`) | ✅ (OpenCode Go) |
-| Antigravity | Local conversation databases (`~/.gemini/antigravity*/conversations`) & Language Server | ✅ |
+| Antigravity | Local conversation databases (`~/.gemini/antigravity*/conversations`, `~/.config/orca/agy-sessions/*/conversations`) & Language Server | ✅ |
 | GitHub Copilot | `~/.local/share/github-copilot/` & `~/.copilot/session-state/` | — |
 | Gemini CLI | `~/.gemini/tmp/` | — |
 | PI | `~/.pi/agent/sessions/` | — |
